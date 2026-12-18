@@ -1,0 +1,273 @@
+// No Telegram account, credentials, real channels or user data in these tests.
+use super::*;
+use tauri::http::Request;
+fn fixture(root: &Path) -> Arc<Core> {
+    let dir = root.to_path_buf();
+    let mut messages: Vec<Value> = vec![];
+    let mut attempts = 0;
+    let td = td::Td::fixture(move |v| match string(&v["@type"]) {
+        "getChat" => json!({"type":{"is_channel":true}}),
+        "getChatHistory" => {
+            if v["from_message_id"] == 0 {
+                json!({"messages":messages})
+            } else {
+                json!({"messages":[]})
+            }
+        }
+        "sendMessage" => {
+            let body = &v["input_message_content"];
+            let path = Path::new(string(&body["document"]["path"]));
+            attempts += 1;
+            if attempts == 1 {
+                return json!({"@type":"error","message":"Test connection interrupted"});
+            }
+            let id = 1000 + messages.len() as u64;
+            let bytes = fs::read(path).unwrap();
+            fs::write(dir.join(format!("doc{id}")), &bytes).unwrap();
+            let msg = json!({"id":id,"chat_id":-100,"content":{"@type":"messageDocument","caption":body["caption"],"document":{"file_name":path.file_name().unwrap().to_str(),"document":{"id":id,"size":bytes.len()}}}});
+            messages.insert(0, msg.clone());
+            msg
+        }
+        "getMessage" => messages
+            .iter()
+            .find(|m| m["id"] == v["message_id"])
+            .unwrap()
+            .clone(),
+        "editMessageCaption" => {
+            let msg = messages
+                .iter_mut()
+                .find(|m| m["id"] == v["message_id"])
+                .unwrap();
+            msg["content"]["caption"] = v["caption"].clone();
+            msg.clone()
+        }
+        "downloadFile" => {
+            json!({"local":{"is_downloading_completed":true,"path":dir.join(format!("doc{}",v["file_id"]))}})
+        }
+        "optimizeStorage" => json!({"@type":"storageStatistics"}),
+        _ => json!({"@type":"error","message":"Unhandled fixture request"}),
+    });
+    Arc::new(Core {
+        root: root.to_path_buf(),
+        key: [3; 32],
+        td,
+        drive: Default::default(),
+        cache: Mutex::new(media::Cache::new(Path::new(":memory:"), [9; 32]).unwrap()),
+        change: Default::default(),
+        lanes: Default::default(),
+        scanned: Default::default(),
+        queue: Default::default(),
+        profiles: Default::default(),
+        settings: Mutex::new(json!({"parallel":2})),
+        dropped: Default::default(),
+        _lock: fs::File::create(root.join("lock")).unwrap(),
+    })
+}
+fn wait(core: &Arc<Core>, state: &str) {
+    core.tick();
+    for _ in 0..500 {
+        if core.queue.lock().unwrap().last().unwrap().state == state {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    let q = core.queue.lock().unwrap();
+    let j = q.last().unwrap();
+    panic!("{}: {}", j.state, j.error)
+}
+#[test]
+fn transfer_scan_edit_seek_restart_and_download() {
+    for encrypted in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let c = fixture(root.path());
+        let request = |name: &str, mut p: Value| {
+            p["chat"] = json!(-100);
+            c.api(name, p).unwrap()
+        };
+        let empty = request("scan", json!({}));
+        assert_eq!(empty["files"], json!([]));
+        if encrypted {
+            let mut d = c.drive.write().unwrap();
+            d.encrypted = Some(1);
+            d.keys[1] = Some([41; 32])
+        }
+        let data: Vec<u8> = (0..2 * CHUNK + 49).map(|i| (i % 241) as u8).collect();
+        let sources = tempfile::tempdir().unwrap();
+        let path = sources.path().join("clip.mp4");
+        fs::write(&path, &data).unwrap();
+        c.dropped.lock().unwrap().push(path);
+        assert_eq!(
+            request("drop", json!({"folder":"Trip","paused":true}))[0]["state"],
+            "Paused"
+        );
+        request("control", json!({"action":"resume","id":1}));
+        wait(&c, "Failed");
+        request("control", json!({"action":"retry","id":1}));
+        wait(&c, "Completed");
+        assert_eq!(request("jobs", json!({}))[0]["done"], 1.0);
+        let uploaded = fs::read(root.path().join("doc1000")).unwrap();
+        assert_eq!(uploaded == data, !encrypted);
+        request(
+            "edit",
+            json!({"id":1000,"fv":true,"folder":"Travel","name":"Movie.mp4"}),
+        );
+        let scan = request("scan", json!({}));
+        let item = &scan["files"][0];
+        assert_eq!(item["path"], "Travel");
+        assert_eq!(item["name"], "Movie.mp4");
+        assert_eq!(item["fav"], true);
+        assert_eq!(item["secure"], encrypted);
+        *c.drive.write().unwrap() = Drive::default();
+        assert_eq!(request("index", json!({})), scan);
+        let get = || {
+            Request::builder()
+                .uri("media://localhost/-100/1000/preview")
+                .header("Range", "bytes=1048560-1048600")
+                .body(vec![])
+                .unwrap()
+        };
+        let response = c.media(get()).unwrap();
+        assert_eq!(response.status(), 206);
+        assert_eq!(response.body(), &data[1048560..1048601]);
+        assert!(request("stats", json!({}))["cache"].as_u64().unwrap() > 0);
+        request("clear", json!({}));
+        assert_eq!(request("stats", json!({}))["cache"], 0);
+        let target = root.path().join("saved.mp4");
+        c.queue.lock().unwrap().push(Job {
+            id: 2,
+            chat: -100,
+            state: "Pending".into(),
+            kind: "Download".into(),
+            entry: c.entry(-100, 1000).unwrap(),
+            size: data.len() as u64,
+            local: target.clone(),
+            ..Default::default()
+        });
+        wait(&c, "Completed");
+        assert!(fs::read(target).unwrap() == data);
+        request("edit", json!({"id":1000,"trash":true}));
+        assert_eq!(request("scan", json!({}))["files"][0]["trash"], true);
+        request("edit", json!({"id":1000,"trash":false}));
+        assert_eq!(request("scan", json!({}))["files"][0]["trash"], false);
+    }
+}
+#[test]
+fn ten_thousand_files() {
+    let timer = std::time::Instant::now();
+    let mut d = Drive::default();
+    for id in 1..=10000 {
+        d.files.insert(
+            id,
+            Entry {
+                meta: json!({"id":id.to_string(),"n":"IMG_9999.HEIC","s":1_000_000,"p":"Travel"}),
+                parts: vec![Part {
+                    mid: id,
+                    file: id,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+    }
+    let rows = d.ui();
+    let bytes = serde_json::to_vec(&rows).unwrap();
+    assert_eq!(rows["files"].as_array().unwrap().len(), 10000);
+    eprintln!(
+        "10k synthetic metadata rows + UI serialization: {:?}, {} bytes",
+        timer.elapsed(),
+        bytes.len()
+    );
+}
+
+#[test]
+fn schedule_preserves_subfolders_skips_hidden_and_can_cancel() {
+    let temp = tempfile::tempdir().unwrap();
+    let c = fixture(temp.path());
+    let source = tempfile::tempdir().unwrap();
+    let folder = source.path().join("Trips");
+    fs::create_dir_all(folder.join("Bali")).unwrap();
+    fs::write(folder.join(".private"), b"skip").unwrap();
+    fs::write(folder.join("Bali/IMG.HEIC"), b"sample").unwrap();
+    std::os::unix::fs::symlink(folder.join(".private"), folder.join("link")).unwrap();
+    *c.drive.write().unwrap() = Drive {
+        chat: -100,
+        ..Default::default()
+    };
+    c.profiles.lock().unwrap().push(
+        serde_json::from_value(json!({"id":12,"chat":-100,"last":0,"interval":1,"source":folder}))
+            .unwrap(),
+    );
+    c.scheduled();
+    c.scheduled();
+    let args = json!({"chat":-100});
+    let jobs = c.api("jobs", args.clone()).unwrap();
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+    assert_eq!(jobs[0]["file"]["path"], "Trips/Bali");
+    for (act, expected) in [("pause", "Paused"), ("resume", "Pending")] {
+        assert_eq!(
+            c.api("control", json!({"chat":-100,"action":act})).unwrap()[0]["state"],
+            expected
+        );
+    }
+    assert_eq!(
+        c.api("control", json!({"chat":-100,"action":"remove","id":1}))
+            .unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        c.api("removeBackup", json!({"chat":-100,"id":12})).unwrap(),
+        json!([])
+    );
+}
+#[test]
+fn reject_app_directory_and_wrong_drive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = fixture(tmp.path());
+    c.drive.write().unwrap().chat = -100;
+    c.dropped.lock().unwrap().push(tmp.path().into());
+    assert!(c.api("drop", json!({"chat":-100})).is_err());
+    assert!(c.api("jobs", json!({"chat":-200})).is_err());
+}
+#[test]
+#[ignore]
+fn app_startup() {
+    let cmd = std::process::Command::new(
+        "target/release/bundle/macos/TeleDrive.app/Contents/MacOS/teledrive",
+    )
+    .arg("--smoke-test")
+    .output()
+    .unwrap();
+    assert!(
+        cmd.status.success() && String::from_utf8_lossy(&cmd.stdout).contains("Native shell ready"),
+        "{}",
+        String::from_utf8_lossy(&cmd.stderr)
+    );
+}
+#[test]
+fn reads_across_parts_without_fetching_the_original_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let c = fixture(tmp.path());
+    let mut e = Entry {
+        meta: json!({"s":8,"pc":2,"n":"two.mp4"}),
+        ..Default::default()
+    };
+    for (i, bytes) in [b"abcd", b"efgh"].into_iter().enumerate() {
+        let mid = 1 + i as i64;
+        e.parts.push(Part {
+            mid,
+            file: mid,
+            offset: i as u64 * 4,
+            size: 4,
+            index: i as u64,
+            ..Default::default()
+        });
+        c.cache
+            .lock()
+            .unwrap()
+            .put(&format!("-100:{mid}:{mid}:0"), bytes, false)
+            .unwrap();
+    }
+    assert!(e.check());
+    assert_eq!(c.read(-100, &e, 3, 6).unwrap(), b"def");
+    assert!(c.read(-100, &e, 0, 9).is_err());
+}

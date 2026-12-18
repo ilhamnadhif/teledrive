@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+  <head><script src="tests/fixture.js"></script>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>TeleDrive — My Drive</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="assets/lucide.js"></script>
+    <link rel="stylesheet" href="drive.css" />
+    <script src="app.js" defer></script>
+    <script src="drive.js" defer></script>
+    <script src="login.js" defer></script>
+    <script src="desktop.js" defer></script>
+  </head>
+  <body>
+    <aside>
+      <div class="lights" data-tauri-drag-region><i></i><i></i><i></i></div>
+      <div class="brand">
+        <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
+          <defs>
+            <linearGradient id="b" x2=".5" y2="1">
+              <stop stop-color="#54c6ff" />
+              <stop offset="1" stop-color="#1674f7" />
+            </linearGradient>
+          </defs>
+          <rect width="40" height="40" rx="12" fill="url(#b)" />
+          <path
+            fill="white"
+            d="M8 18 31 9q2-1 1.5 2l-4.7 20q-.4 1.9-2.5.6L18 26l-4 3.5.4-6.3 13-10-15 8.8-5.1-1.7q-2-1 .7-2.3"
+          /></svg
+        >TeleDrive
+      </div>
+      <nav></nav>
+      <div class="base">
+        <button id="storage" title="Storage breakdown"></button
+        ><button id="account">
+          <img src="assets/portrait.jpg" alt="" /><span
+            >Ilham<small>Demo drive</small></span
+          ><i data-lucide="settings"></i>
+        </button>
+      </div>
+    </aside>
+    <main>
+      <header data-tauri-drag-region>
+        <button id="sidebar" title="Toggle sidebar">
+          <i data-lucide="panel-left"></i>
+        </button>
+        <button id="back" title="Back">
+          <i data-lucide="chevron-left"></i></button
+        ><button id="forward" title="Forward">
+          <i data-lucide="chevron-right"></i>
+        </button>
+        <div id="path"></div>
+        <label class="search"
+          ><i data-lucide="search"></i
+          ><input
+            id="query"
+            type="search"
+            placeholder="Search files"
+            autocomplete="off"
+          /><kbd>⌘ K</kbd></label
+        >
+        <button id="create" title="New folder">
+          <i data-lucide="folder-plus"></i>
+        </button>
+        <button class="primary" id="upload">
+          <i data-lucide="upload"></i>Upload
+        </button>
+      </header>
+      <div id="scroll">
+        <div id="workspace" hidden></div>
+        <div id="content">
+          <section id="folders">
+            <div class="row">
+              <button id="fold">
+                <h2>Folders</h2>
+                <i data-lucide="chevron-down"></i>
+              </button>
+            </div>
+            <div class="foldergrid"></div>
+          </section>
+          <div class="row" id="tools">
+            <h2>Files</h2>
+            <span id="count"></span> <button id="sort"></button
+            ><button id="filter" title="Filter files">
+              <i data-lucide="list-filter"></i>
+            </button>
+            <button id="select" title="Select files">
+              <i data-lucide="square-check"></i>
+            </button>
+            <div class="switch">
+              <button id="grid" title="Grid view">
+                <i data-lucide="layout-grid"></i></button
+              ><button id="list" title="List view">
+                <i data-lucide="list"></i>
+              </button>
+            </div>
+          </div>
+          <div id="bulk" hidden></div>
+          <div id="files"></div>
+        </div>
+      </div>
+      <div id="strip"></div>
+    </main>
+    <input type="file" hidden id="dir" webkitdirectory multiple />
+    <div id="menu" hidden></div>
+    <div id="toast" role="status" hidden></div>
+    <dialog id="sheet"></dialog>
+    <dialog id="viewer"></dialog>
+    <input hidden type="file" id="picker" multiple />
+    <div id="drop" hidden>Drop files to try a local preview</div>
+  </body>
+</html>

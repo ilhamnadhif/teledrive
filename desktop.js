@@ -1,0 +1,751 @@
+// Native bridge. The browser prototype never makes Telegram calls.
+let activeChat = 0,
+  driveTitle = "",
+  authTimer,
+  scanInterval,
+  preferences = {},
+  polling = false,
+  allowWrite = false,
+  initialPage = true,
+  version = "";
+const invoke = (op, p = {}) =>
+  window.__TAURI__.core.invoke("drive", { op, p: { chat: activeChat, ...p } });
+function reportError(err) {
+  const message = String(err).slice(0, 500);
+  const box = login.open
+    ? $("#login .nativeError")
+    : viewer.open
+      ? $("#viewer footer")
+      : null;
+  if (box) box.textContent = message;
+  else toast(message);
+}
+const guard =
+  (fn) =>
+  async (...args) => {
+    try {
+      await fn(...args);
+    } catch (e) {
+      reportError(e);
+    }
+  };
+const field = (name, label, type = "text", placeholder = "") =>
+  `<label class="authField">${label}<input required autocomplete="off" autocapitalize="none" spellcheck="false" name="${name}" type="${type}" placeholder="${placeholder}"></label>`;
+function formStep(key, desc, body, label, submit, options = [], titleOverride) {
+  clearTimeout(authTimer);
+  clearInterval(scanInterval);
+  if (!login.open) login.showModal();
+  const [step, i, title] = screens[key];
+  login.innerHTML = `<div class="scene" data-tauri-drag-region><div class="brand">${$(".brand svg").outerHTML}TeleDrive</div>
+ <div class="steps">${flow.map((n, k) => `<div class="${step === k ? "here" : ""}"><b>${k < step ? icon("check") : k + 1}</b>${n}</div>`).join("")}</div></div>
+ <div class="onboard"><div class="between" data-tauri-drag-region><small>Telegram · macOS</small><button id="loginUpdate" title="Check for updates">${icon("refresh-cw")}</button></div>
+ <form class="step step-${key}">${key === "qr" ? "" : `<div class="stamp">${icon(i)}</div>`}<h1>${esc(titleOverride || title)}</h1><p>${esc(desc)}</p>${body}
+ <small role="alert" class="nativeError"></small>
+ ${label ? `<button class="primary">${label} ${icon("arrow-right")}</button>` : ""}
+ ${options.map(([text], n) => `<button type="button" class="link" data-choice="${n}">${esc(text)}</button>`).join("")}</form>
+ <div class="disclaimer">${icon("shield-check")} Session data stays on this Mac</div></div>`;
+  draw();
+  const form = $("#login form");
+  $("#loginUpdate").onclick = guard(checkUpdate);
+  form.onsubmit = guard(async (e) => {
+    e.preventDefault();
+    const b = form.querySelector(".primary");
+    if (!b || b.disabled) return;
+    b.disabled = true;
+    try {
+      await submit(Object.fromEntries(new FormData(form)));
+    } finally {
+      b.disabled = false;
+    }
+  });
+  form
+    .querySelectorAll("[data-choice]")
+    .forEach((b) => (b.onclick = guard(options[Number(b.dataset.choice)][1])));
+  form.querySelector("input")?.focus();
+}
+function welcome() {
+  formStep(
+    "welcome",
+    "Browse your Telegram files on this Mac. Start with your existing drive to keep your folders and original uploads.",
+    `<div class="features">${[
+      ["folder-open", "Keep your existing folders"],
+      ["image", "Preview HEIC, videos and documents"],
+      ["arrow-up-down", "Manage uploads and backups"],
+    ]
+      .map(([i, t]) => `<div>${icon(i)}${t}</div>`)
+      .join("")}</div>`,
+    "Get started",
+    credentials,
+  );
+}
+function credentials() {
+  formStep(
+    "api",
+    "Use the API ID and hash from your application at my.telegram.org. These values are saved on this Mac.",
+    field("id", "API ID", "number") + field("hash", "API hash", "password"),
+    "Continue",
+    async (p) => {
+      await invoke("configure", { id: Number(p.id), hash: p.hash.trim() });
+      await checkAuth();
+    },
+  );
+}
+async function qrLogin() {
+  await invoke("qr");
+  await checkAuth();
+}
+function phoneLogin() {
+  formStep(
+    "phone",
+    "Use your international number including the country code.",
+    field("value", "Phone number", "tel", "+62"),
+    "Continue",
+    sendAuth("phone"),
+    [["Use QR code", qrLogin]],
+  );
+}
+function sendAuth(op) {
+  return async ({ value }) => {
+    await invoke(op, { value });
+    await checkAuth();
+  };
+}
+function pollAuth() {
+  clearTimeout(authTimer);
+  authTimer = setTimeout(guard(checkAuth), 950);
+}
+async function checkAuth() {
+  const { state, qr } = await invoke("auth");
+  switch (state) {
+    case "authorizationStateWaitTdlibParameters":
+      return welcome();
+    case "authorizationStateWaitPhoneNumber":
+      return phoneLogin();
+    case "authorizationStateWaitOtherDeviceConfirmation":
+      if (!$("#login .qr img"))
+        formStep(
+          "qr",
+          "On your phone, open Telegram → Settings → Devices → Link Desktop Device.",
+          '<div class="qr"><img alt="Telegram sign-in QR code" width="180" height="180"></div>',
+          null,
+          null,
+          [["Use phone number", phoneLogin]],
+        );
+      if (qr) $("#login .qr img").src = "data:image/svg+xml;base64," + qr;
+      return pollAuth();
+    case "authorizationStateWaitCode":
+      return formStep(
+        "code",
+        "Enter the login code you received from Telegram.",
+        field("value", "Login code", "text"),
+        "Verify",
+        sendAuth("code"),
+      );
+    case "authorizationStateWaitPassword":
+      return formStep(
+        "password",
+        "Enter your Telegram two-step verification password.",
+        field("value", "Password", "password"),
+        "Verify",
+        sendAuth("password"),
+      );
+    case "authorizationStateWaitEmailAddress":
+      return formStep(
+        "email",
+        "Telegram requires an email address.",
+        field("value", "Email", "email"),
+        "Continue",
+        sendAuth("email"),
+      );
+    case "authorizationStateWaitEmailCode":
+      return formStep(
+        "email",
+        "Enter the verification code sent to your email.",
+        field("value", "Verification code"),
+        "Continue",
+        sendAuth("emailCode"),
+      );
+    case "authorizationStateReady": {
+      const last = Number(localStorage.getItem("channel"));
+      if (last && initialPage) {
+        initialPage = false;
+        try {
+          const d = await invoke("index", { chat: last });
+          driveTitle = localStorage.getItem("driveTitle") || "My Drive";
+          loadDrive(d);
+          return openDrive();
+        } catch {}
+      }
+      return pickDrive();
+    }
+    case undefined:
+    case null:
+    case "authorizationStateWaitEncryptionKey":
+      return pollAuth();
+    default:
+      formStep(
+        "api",
+        "Telegram returned " + state + ". Retry or relaunch TeleDrive.",
+        "",
+        "Retry",
+        checkAuth,
+        [],
+        "Sign-in unavailable",
+      );
+  }
+}
+async function pickDrive() {
+  if (jobs.some(active))
+    throw Error("Finish or cancel pending transfers before switching drives.");
+  formStep(
+    "drive",
+    "Looking for your existing Telegram channels…",
+    "",
+    "",
+    null,
+  );
+  const options = await invoke("chats");
+  formStep(
+    "drive",
+    "Select your existing private TeleDrive channel. Scanning does not edit or re-upload any files.",
+    `<select required name="id"><option value="">Choose a channel</option>${options.map((c) => `<option value="${c.id}">${esc(c.title)} · ${c.id}</option>`).join("")}</select>`,
+    "Scan existing drive",
+    async ({ id }) => {
+      driveTitle = options.find((c) => String(c.id) === id).title;
+      await syncDrive(Number(id));
+    },
+    [["Refresh channels", pickDrive]],
+  );
+}
+async function syncDrive(chat, password = "") {
+  if (jobs.some((j) => j.state === "Running"))
+    throw Error("Pause transfers before rescanning.");
+  formStep(
+    "scan",
+    "Reading channel history and file captions. Originals stay in Telegram.",
+    '<div class="scan"><div class="meter"><i></i></div><small>Starting…</small></div>',
+    "",
+    null,
+  );
+  scanInterval = setInterval(
+    guard(async () => {
+      const n = await invoke("scanned");
+      if ($(".scan small"))
+        $(".scan small").textContent = n.toLocaleString() + " messages scanned";
+    }),
+    700,
+  );
+  let data;
+  try {
+    data = await invoke("scan", { chat, password });
+  } catch (e) {
+    return formStep(
+      "error",
+      String(e),
+      "",
+      "Try again",
+      () => syncDrive(chat),
+      [["Choose a channel", pickDrive]],
+      "Scan interrupted",
+    );
+  }
+  loadDrive(data);
+  if (data.locked && data.hasBackup) {
+    formStep(
+      "recover",
+      data.locked +
+        " encrypted records need a recovery key. Your passphrase stays on this Mac.",
+      field("password", "Recovery passphrase", "password"),
+      "Unlock",
+      (p) => syncDrive(chat, p.password),
+      [["View readable files only", () => reviewDrive(data)]],
+    );
+  } else reviewDrive(data);
+}
+function reviewDrive(d) {
+  formStep(
+    "review",
+    driveTitle + " · Review the local index before browsing.",
+    `<dl><dt>Files</dt><dd>${files.length}</dd><dt>Folders</dt><dd>${folders.length}</dd><dt>Storage used</dt><dd>${bytes(sum(files))}</dd><dt>Locked</dt><dd>${d.locked}</dd><dt>Incomplete</dt><dd>${d.broken}</dd></dl>`,
+    "Open My Drive",
+    openDrive,
+    [["Choose a different drive", pickDrive]],
+  );
+}
+function loadDrive(d) {
+  if (activeChat !== d.chat) {
+    jobs.length = 0;
+    allowWrite = false;
+  }
+  activeChat = d.chat;
+  const names = new Set([
+    ...d.folders,
+    ...JSON.parse(localStorage.getItem("folders" + d.chat) || "[]"),
+  ]);
+  for (const f of d.files) if (f.path) names.add(f.path);
+  folders.length = 0;
+  for (const name of names) folders.push(name);
+  const ids = new Map(folders.map((n, i) => [n, i]));
+  files.length = 0;
+  for (const f of d.files) {
+    f.folder = ids.get(f.path) ?? null;
+    files.push(f);
+  }
+  $("#account strong").textContent = driveTitle;
+  $("#account small").textContent = d.locked
+    ? d.locked + " locked"
+    : d.broken
+      ? d.broken + " incomplete"
+      : d.encrypted
+        ? "Encrypted drive"
+        : "Telegram";
+}
+async function openDrive() {
+  localStorage.setItem("channel", activeChat);
+  localStorage.setItem("driveTitle", driveTitle);
+  historyStack = ["My Drive"];
+  pos = 0;
+  go("My Drive", false);
+  login.close();
+  await refreshJobs();
+  await refreshBackups();
+}
+async function readStats() {
+  const s = await invoke("stats");
+  cache = s.cache;
+  deviceFree = s.free;
+  preferences = s.settings;
+  version = s.version;
+  limit = preferences.parallel;
+  delayNew = !!preferences.delayNew;
+}
+function desktopSettings() {
+  const options = (arr, value) =>
+    arr
+      .map((n) => `<option ${n === value ? "selected" : ""}>${n}</option>`)
+      .join("");
+  dialog(
+    "Drive settings",
+    `<p>${esc(driveTitle)} · TeleDrive v${esc(version)}</p>
+ <label>Parallel transfers<select id="parallel">${options([1, 2, 3, 4], limit)}</select></label>
+ <label>New uploads<select id="auto"><option>Start automatically</option><option ${delayNew ? "selected" : ""}>Add paused</option></select></label>
+ <label>Preview cache (GB)<select id="budget">${options([1, 5, 10, 20, 50], preferences.gb)}</select></label>
+ <label>Expire after (days)<select id="expiry">${options([1, 3, 7, 14, 30], preferences.days)}</select></label>
+ <label>Clear on quit<select id="exit"><option>No</option><option ${preferences.exit ? "selected" : ""}>Yes</option></select></label>
+ <small>Thumbnails have a separate 500 MB budget. Downloads stay on disk until you remove them.</small>
+ <div class="settingsLinks"><button type="button" id="update">${icon("refresh-cw")} Check for updates</button></div>`,
+    "Save changes",
+    () => {
+      const prefs = {
+        parallel: +$("#parallel").value,
+        delayNew: !!$("#auto").selectedIndex,
+        gb: +$("#budget").value,
+        days: +$("#expiry").value,
+        exit: !!$("#exit").selectedIndex,
+      };
+      invoke("preferences", prefs)
+        .then(readStats)
+        .then(render)
+        .catch(reportError);
+    },
+  );
+  $("#update").onclick = guard(async () => {
+    sheet.close();
+    await checkUpdate();
+  });
+  sheet.querySelector(".actions button").onclick = () => sheet.close();
+  draw();
+}
+async function checkUpdate() {
+  dialog(
+    "Software update",
+    "<p>Checking GitHub Releases…</p>",
+    "Close",
+    () => {},
+  );
+  const old = $("#sheet form");
+  try {
+    const result = await invoke("check");
+    if (!old.isConnected || !sheet.open) return;
+    sheet.close();
+    dialog(
+      "Software update",
+      `<p>TeleDrive ${esc(result.current)}</p><p>${result.next ? "Version " + esc(result.next) + " is available. The app will verify its signature before installation." : "No newer stable release found."}</p>`,
+      result.next ? "Install update" : "Done",
+      () => {
+        if (!result.next) return;
+        setTimeout(() => {
+          dialog(
+            "Installing update",
+            "<p>Verifying the signed package…</p>",
+            "Close",
+            () => {},
+          );
+          invoke("install", { version: result.next })
+            .then(() => {
+              sheet.close();
+              dialog(
+                "Update installed",
+                "<p>Quit and reopen TeleDrive to start the new version.</p>",
+                "Done",
+                () => {},
+              );
+            })
+            .catch((e) => {
+              $("#sheet p").textContent = String(e);
+            });
+        }, 10);
+      },
+    );
+  } catch (e) {
+    old.querySelector("p").textContent = String(e);
+  }
+}
+function confirmWrite(fn) {
+  if (allowWrite) return guard(fn)();
+  dialog(
+    "Enable changes?",
+    `<p>Selected channel: <b>${esc(driveTitle)}</b> (${activeChat}).</p><p>Uploads and edits will be sent to this channel. Only continue if this is your private TeleDrive channel.</p>`,
+    "Enable for this session",
+    () => {
+      allowWrite = true;
+      setTimeout(guard(fn), 0);
+    },
+  );
+}
+async function updateEntry(f, changes) {
+  if (!allowWrite) {
+    if (viewer.open) viewer.close();
+    confirmWrite(() => updateEntry(f, changes));
+    return;
+  }
+  const updated = await invoke("edit", { id: f.id, ...changes });
+  Object.assign(f, updated, { folder: folders.indexOf(updated.path) });
+  render();
+}
+function moveNative(entries) {
+  dialog(
+    "Move files",
+    '<select><option value="">My Drive</option>' +
+      folders.map((n) => `<option>${esc(n)}</option>`).join("") +
+      "</select>",
+    "Move",
+    () => {
+      const value = $("#sheet select").value;
+      setTimeout(
+        () =>
+          confirmWrite(async () => {
+            for (const f of entries) await updateEntry(f, { folder: value });
+            stopSelect();
+          }),
+        0,
+      );
+    },
+  );
+}
+function desktopFileMenu(e, f) {
+  const edit = (values) => () => confirmWrite(() => updateEntry(f, values));
+  popup(e, [
+    ["eye", "Preview", () => preview(f)],
+    ["info", "File details", () => details(f)],
+    ["download", "Download", () => download(f)],
+    ["star", f.fav ? "Unfavorite" : "Add to favorites", edit({ fv: !f.fav })],
+    [
+      "pencil",
+      "Rename",
+      () =>
+        nameBox("Rename file", f.name, (name) => {
+          setTimeout(edit({ name }), 0);
+        }),
+    ],
+    ["folder-input", "Move to folder", () => moveNative([f])],
+    [
+      "archive",
+      f.archived ? "Unarchive" : "Archive",
+      edit({ ar: !f.archived, hd: false }),
+    ],
+    [
+      "eye-off",
+      f.hidden ? "Unhide" : "Hide",
+      edit({ hd: !f.hidden, ar: false }),
+    ],
+    [
+      f.trash ? "undo-2" : "trash-2",
+      f.trash ? "Restore" : "Move to trash",
+      edit({ trash: !f.trash }),
+    ],
+  ]);
+}
+function desktopFolderMenu(id) {
+  return [
+    ["folder-open", "Open", () => go(id)],
+    [
+      "upload",
+      "Upload here",
+      () => desktopTransfer("upload", { folder: folders[id] }),
+    ],
+  ];
+}
+function desktopBackups() {
+  const icons = ["Manual", "Hourly", "Daily", "Weekly"];
+  const intervals = [0, 1, 24, 168];
+  work.innerHTML = `<div class="heading between"><div><h2>Folder backups</h2><small>Mac → ${esc(driveTitle)}</small></div>${btn("Add folder", "folder-plus", "nativeFolder", "outline")}</div>
+ <div class="box">${
+   backups
+     .filter((b) => b.name.toLowerCase().includes(query.value.toLowerCase()))
+     .map(
+       (b, i) =>
+         `<div class="job">${folderIcon(i + 1000)}<div class="grow"><strong>${esc(b.name)}</strong><small>${icons[intervals.indexOf(b.interval)]} · ${b.last ? "Last scan " + new Date(b.last).toLocaleString() : "Not scanned yet"}</small></div>${btn("Back up", "cloud-upload", "snapshot:" + b.id, "outline")}${action("Schedule", "settings-2", "schedule:" + b.id)}${action("Remove backup", "x", "removeBackup:" + b.id)}</div>`,
+     )
+     .join("") ||
+   blank(
+     "folder-sync",
+     "Select a folder on your Mac",
+     "Choose a folder to back up its contents to this drive.",
+   )
+ }</div>
+ <p class="hint">Runs while TeleDrive is open on this drive. Subfolders are included. Hidden folder contents and symbolic links are skipped. Files with matching SHA-256 hashes are skipped. Changed files are kept as new versions.</p>${btn("View transfers", "arrow-up-down", "transfers", "link")}`;
+}
+async function refreshBackups(op = "profiles", params = {}) {
+  const rows = await invoke(op, params);
+  backups.splice(0, backups.length, ...rows);
+  if (page === "Backups") render();
+}
+function backupAction(act, id) {
+  const b = backups.find((b) => b.id === id);
+  if (act === "nativeFolder")
+    return guard(() => refreshBackups("chooseBackup"))();
+  if (act === "snapshot") return desktopTransfer("snapshot", { id });
+  if (act === "removeBackup")
+    return dialog(
+      "Stop backing up this folder?",
+      "<p>Queued transfers and files in Telegram will remain.</p>",
+      "Remove",
+      () => guard(() => refreshBackups("removeBackup", { id }))(),
+    );
+  if (act === "schedule") {
+    dialog(
+      "Backup schedule",
+      `<p>Upload new or changed files in ${esc(b.name)} to ${esc(driveTitle)} automatically when this drive is active. The first scan may start within a minute.</p><select id="interval">${[
+        [0, "Manual"],
+        [1, "Hourly"],
+        [24, "Daily"],
+        [168, "Weekly"],
+      ]
+        .map(
+          ([n, label]) =>
+            `<option value="${n}" ${b.interval === n ? "selected" : ""}>${label}</option>`,
+        )
+        .join("")}</select>`,
+      "Save schedule",
+      () => {
+        const hours = +$("#interval").value;
+        const run = () => refreshBackups("scheduleBackup", { id, hours });
+        setTimeout(() => (hours ? confirmWrite(run) : guard(run)()), 0);
+      },
+    );
+  }
+}
+function desktopAction(act, arg) {
+  const command = {
+    toggle: "",
+    toggleAll: "",
+    cancel: "remove",
+    remove: "remove",
+    retry: "retry",
+    retryAll: "retry",
+    clearHistory: "clear",
+  };
+  if (Object.hasOwn(command, act)) {
+    const j = jobs.find((x) => x.id === +arg);
+    const action =
+      command[act] ||
+      ((
+        j
+          ? j.state === "Running" || j.state === "Pending"
+          : jobs.some((x) => x.state === "Running")
+      )
+        ? "pause"
+        : "resume");
+    const run = () =>
+      invoke("control", { action, id: Number(arg) || 0 }).then(refreshJobs);
+    if (["retry", "resume"].includes(action) && (!j || uploaded(j)))
+      confirmWrite(run);
+    else guard(run)();
+    return true;
+  }
+  if (act === "cache") {
+    dialog(
+      "Clear preview cache?",
+      "<p>Your downloads and Telegram files will stay intact.</p>",
+      "Clear cache",
+      () => {
+        invoke("clear").then(readStats).then(render).catch(reportError);
+      },
+    );
+    return true;
+  }
+  if (["nativeFolder", "schedule", "snapshot", "removeBackup"].includes(act)) {
+    backupAction(act, Number(arg));
+    return true;
+  }
+  if (["trash", "star", "move"].includes(act)) {
+    const entries = [...selected];
+    if (act === "move") moveNative(entries);
+    else
+      confirmWrite(async () => {
+        for (const f of entries)
+          await updateEntry(
+            f,
+            act === "star" ? { fv: true } : { trash: page !== "Trash" },
+          );
+        stopSelect();
+      });
+    return true;
+  }
+  return false;
+}
+function desktopTransfer(op, p = {}) {
+  const run = async () => {
+    const prev = jobs.length;
+    await invoke(op, {
+      folder: typeof page === "number" ? folders[page] : "",
+      paused: op !== "download" && delayNew,
+      ...p,
+    });
+    await refreshJobs();
+    if (op === "snapshot") {
+      await refreshBackups();
+      if (jobs.length === prev) toast("No new files to upload");
+    }
+    if (jobs.length > prev) {
+      if (viewer.open) viewer.close();
+      tab = op === "download" ? "Downloads" : "Uploads";
+      go("Transfers");
+    }
+  };
+  if (op === "download") guard(run)();
+  else confirmWrite(run);
+}
+async function refreshJobs() {
+  if (!activeChat) return;
+  const chat = activeChat,
+    rows = await invoke("jobs");
+  if (chat !== activeChat) return;
+  const prev = new Map(jobs.map((j) => [j.id, j]));
+  let changed = jobs.length !== rows.length,
+    completed = false;
+  const t = performance.now();
+  jobs.length = 0;
+  for (const j of rows) {
+    const before = prev.get(j.id);
+    if (before?.state !== j.state || before?.action !== j.action)
+      changed = true;
+    if (j.state === "Completed" && before?.state !== "Completed" && uploaded(j))
+      completed = true;
+    j.t = t;
+    j.rate =
+      before && t > before.t
+        ? Math.max(
+            0,
+            ((j.done - before.done) * j.file.size * 1000) / (t - before.t),
+          )
+        : 0;
+    jobs.push(j);
+  }
+  if (completed) loadDrive(await invoke("library"));
+  if (changed || completed) render();
+  else progress();
+}
+if (native) {
+  document.body.classList.add("desktop");
+  login.oncancel = (e) => e.preventDefault();
+  login.onclick = null;
+  login.onclose = null;
+  $("#account").innerHTML =
+    '<span class="status">' +
+    icon("user-round") +
+    '</span><span class="grow"><strong>TeleDrive</strong><small>Telegram</small></span>' +
+    icon("settings");
+  $("#account").onclick = (e) =>
+    popup(e, [
+      ["settings", "Drive settings", desktopSettings],
+      ["refresh-cw", "Sync now", guard(() => syncDrive(activeChat))],
+      ["hard-drive", "Switch drive", guard(pickDrive)],
+      ["arrow-up-circle", "Check for updates", guard(checkUpdate)],
+    ]);
+  $("#upload").onclick = () => desktopTransfer("upload");
+  $("#create").onclick = () =>
+    nameBox("New folder", "", (name) => {
+      if (folders.includes(name) || name.includes("/")) return false;
+      folders.push(name);
+      const key = "folders" + activeChat;
+      localStorage.setItem(
+        key,
+        JSON.stringify([
+          ...JSON.parse(localStorage.getItem(key) || "[]"),
+          name,
+        ]),
+      );
+      go(folders.length - 1);
+      toast("Folder path syncs with its first file");
+    });
+  $("#storage").onclick = guard(async () => {
+    await readStats();
+    go("Storage");
+  });
+  window.ondrop = (e) => e.preventDefault();
+  window.ondragover = (e) => e.preventDefault();
+  window.__TAURI__.event.listen("local-drop", () => {
+    if (!document.querySelector("dialog[open]") && activeChat)
+      desktopTransfer("drop");
+  });
+  document.addEventListener(
+    "error",
+    (e) => {
+      const img = e.target;
+      if (img instanceof HTMLImageElement && img.closest(".thumb,.tile")) {
+        img.replaceWith(document.createTextNode("No thumbnail"));
+      }
+    },
+    true,
+  );
+  window.addEventListener("unhandledrejection", (e) => reportError(e.reason));
+  setInterval(() => {
+    if (activeChat && backups.some((b) => b.interval) && !polling)
+      guard(async () => {
+        await refreshJobs();
+        await refreshBackups();
+      })();
+  }, 15000);
+  setInterval(() => {
+    if (
+      !polling &&
+      jobs.some((j) => ["Pending", "Running"].includes(j.state))
+    ) {
+      polling = true;
+      refreshJobs()
+        .catch(reportError)
+        .finally(() => (polling = false));
+    }
+  }, 900);
+  render();
+  formStep("welcome", "Opening your local session…", "", "", null);
+  readStats()
+    .then(checkAuth)
+    .then(() => {
+      if (login.querySelector("form h1")) return invoke("shown");
+    })
+    .catch(reportError);
+}
+async function quickLook(f, convert) {
+  const status = $("#viewer footer"),
+    label = status.textContent;
+  status.textContent = "Preparing a temporary copy · " + bytes(f.size);
+  try {
+    await invoke("quicklook", { id: f.id, convert });
+    status.textContent = label;
+  } catch (e) {
+    status.textContent = String(e);
+  }
+}

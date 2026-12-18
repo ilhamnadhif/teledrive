@@ -1,0 +1,17 @@
+{
+  "name": "teledrive-mac",
+  "private": true,
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "prepare-ui": "sh scripts/ui.sh",
+    "test": "sh scripts/test.sh",
+    "release": "sh scripts/release.sh",
+    "build:local": "tauri build --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'"
+  },
+  "devDependencies": {
+    "@prebuilt-tdlib/darwin-arm64": "^0.1008072.0",
+    "@resvg/resvg-js": "^2.6.2",
+    "@tauri-apps/cli": "^2"
+  }
+}

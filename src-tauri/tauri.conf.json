@@ -1,0 +1,57 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "TeleDrive",
+  "identifier": "id.ilham.teledrive.mac",
+  "version": "0.1.0",
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "npm run prepare-ui",
+    "beforeDevCommand": "npm run prepare-ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "TeleDrive",
+        "width": 1280,
+        "height": 830,
+        "minWidth": 560,
+        "minHeight": 520,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: blob: media://localhost; style-src 'self' 'unsafe-inline'; media-src 'self' blob: media://localhost; frame-src media://localhost blob:; connect-src ipc: http://ipc.localhost 'self' media://localhost; object-src 'none'",
+      "capabilities": [
+        {
+          "identifier": "local",
+          "windows": ["main"],
+          "permissions": [
+            "core:window:allow-start-dragging",
+            "core:event:default"
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app"],
+    "icon": ["icons/icon.icns", "icons/icon.png"],
+    "resources": ["bin/*"],
+    "createUpdaterArtifacts": true,
+    "macOS": {
+      "minimumSystemVersion": "13.0",
+      "signingIdentity": "-",
+      "entitlements": "local.plist"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdBNUI0ODgxNzhCNjZGRDcKUldUWGI3WjRnVWhiZWplTTVycFpHUFdXai8vdHdER0xWRGw2dk96azFKY2U2L2lyUnFveHZJTEsK",
+      "endpoints": []
+    }
+  }
+}

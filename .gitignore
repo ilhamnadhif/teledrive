@@ -1,0 +1,13 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/bin/
+.DS_Store
+.env*
+*.key
+*.sig
+
+src-tauri/icons/*
+!src-tauri/icons/icon.icns
+!src-tauri/icons/icon.png

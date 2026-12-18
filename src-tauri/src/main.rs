@@ -1,0 +1,321 @@
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tauri::{Emitter, Manager};
+mod crypto;
+mod library;
+mod media;
+mod td;
+mod transfer;
+mod update;
+use crypto::*;
+use library::*;
+use transfer::*;
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn string(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+fn num(v: &Value) -> i64 {
+    v.as_i64().unwrap_or_default()
+}
+fn store(path: &Path, key: &Key, data: &impl Serialize) -> Result<()> {
+    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    temp.write_all(&seal(key, &serde_json::to_vec(data)?))?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(())
+}
+struct Core {
+    root: PathBuf,
+    key: Key,
+    td: td::Td,
+    drive: RwLock<Drive>,
+    cache: Mutex<media::Cache>,
+    change: Mutex<()>,
+    lanes: [Mutex<()>; 16],
+    scanned: AtomicU64,
+    queue: Mutex<Vec<Job>>,
+    profiles: Mutex<Vec<Backup>>,
+    settings: Mutex<Value>,
+    dropped: Mutex<Vec<PathBuf>>,
+    _lock: fs::File,
+}
+impl Core {
+    fn init(root: PathBuf, lib: PathBuf) -> Result<Arc<Self>> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        fs::create_dir_all(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        let lock = fs::File::create(root.join("app.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock).context("Another TeleDrive instance is active")?;
+        let path = root.join("device.key");
+        if !path.exists() {
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?
+                .write_all(&random::<32>())?;
+        }
+        let key: Key = fs::read(path)?[..].try_into()?;
+        let cache = media::Cache::new(&root.join("previews.sqlite"), key)?;
+        let td = td::Td::new(&lib)?;
+        let read = |name: &str| -> Result<Value> {
+            Ok(serde_json::from_slice(&open(
+                &key,
+                &fs::read(root.join(name))?,
+            )?)?)
+        };
+        let settings = read("preferences")
+            .unwrap_or_else(|_| json!({"gb":5,"days":7,"parallel":2,"exit":false}));
+        if let Ok(creds) = read("credentials") {
+            td.configure(&root, &creds, &key)?
+        }
+        let mut queue: Vec<Job> = serde_json::from_value(read("jobs").unwrap_or(json!([])))?;
+        for j in &mut queue {
+            if matches!(j.state.as_str(), "Running" | "Pending") {
+                j.state = "Paused".into();
+                j.action.clear();
+            }
+        }
+        let profiles = serde_json::from_value(read("backups").unwrap_or(json!([])))?;
+        let core = Arc::new(Self {
+            root,
+            key,
+            cache: Mutex::new(cache),
+            td,
+            drive: Default::default(),
+            change: Default::default(),
+            lanes: Default::default(),
+            scanned: Default::default(),
+            queue: Mutex::new(queue),
+            profiles: Mutex::new(profiles),
+            settings: Mutex::new(settings),
+            dropped: Default::default(),
+            _lock: lock,
+        });
+        Ok(core)
+    }
+    fn save_drive(&self, d: &Drive) -> Result<()> {
+        store(&self.root.join(format!("{}.index", d.chat)), &self.key, d)
+    }
+    fn load_drive(&self, chat: i64) -> Result<Drive> {
+        Ok(serde_json::from_slice(&open(
+            &self.key,
+            &fs::read(self.root.join(format!("{chat}.index")))?,
+        )?)?)
+    }
+    fn entry(&self, chat: i64, id: i64) -> Result<Entry> {
+        let d = self.drive.read().unwrap();
+        ensure!(d.chat == chat, "Wrong drive");
+        d.files.get(&id).cloned().context("File not in index")
+    }
+    fn cleanup(&self, clear: bool) -> Result<()> {
+        let settings = self.settings.lock().unwrap().clone();
+        let days = num(&settings["days"]).clamp(1, 365) as u64;
+        let size = num(&settings["gb"]).clamp(1, 100) as u64 * 1024 * CHUNK;
+        self.cache
+            .lock()
+            .unwrap()
+            .clean(if clear { 0 } else { size }, days)?;
+        if self.td.ready() {
+            let _=self.td.call(json!({"@type":"optimizeStorage","size":0,"ttl":if clear{0}else{120},"count":0,"immunity_delay":if clear{0}else{60}}));
+        }
+        Ok(())
+    }
+    fn api(self: &Arc<Self>, op: &str, p: Value) -> Result<Value> {
+        let chat = num(&p["chat"]);
+        match op {
+            "shown" => {
+                UI_READY.store(1, Ordering::Relaxed);
+                Ok(Value::Null)
+            }
+            "auth" => Ok(self.td.auth()),
+            "configure" => {
+                ensure!(
+                    num(&p["id"]) > 0 && string(&p["hash"]).len() == 32,
+                    "Enter a valid API ID and hash"
+                );
+                self.td.configure(&self.root, &p, &self.key)?;
+                store(&self.root.join("credentials"), &self.key, &p)?;
+                Ok(Value::Null)
+            }
+            "phone" => self
+                .td
+                .call(json!({"@type":"setAuthenticationPhoneNumber","phone_number":p["value"]})),
+            "qr" => self
+                .td
+                .call(json!({"@type":"requestQrCodeAuthentication","other_user_ids":[]})),
+            "code" => self
+                .td
+                .call(json!({"@type":"checkAuthenticationCode","code":p["value"]})),
+            "password" => self
+                .td
+                .call(json!({"@type":"checkAuthenticationPassword","password":p["value"]})),
+            "email" => self
+                .td
+                .call(json!({"@type":"setAuthenticationEmailAddress","email_address":p["value"]})),
+            "emailCode" => self.td.call(json!({
+                "@type":"checkAuthenticationEmailCode",
+                "code":{"@type":"emailAddressAuthenticationCode","code":p["value"]}
+            })),
+            "chats" => Ok(self.td.chats()),
+            "scanned" => Ok(json!(self.scanned.load(Ordering::Relaxed))),
+            "scan" => self.scan(chat, string(&p["password"])),
+            "index" => {
+                ensure!(self.td.ready(), "Sign in first");
+                let _guard = self.change.lock().unwrap();
+                let d = self.load_drive(chat)?;
+                ensure!(d.chat == chat, "Drive mismatch");
+                let ui = d.ui();
+                *self.drive.write().unwrap() = d;
+                Ok(ui)
+            }
+            "library" => Ok(self.drive.read().unwrap().ui()),
+            "edit" => self.edit(chat, &p),
+            "stats" => Ok(json!({
+                "cache": self.cache.lock().unwrap().size(),
+                "free":fs2::available_space(&self.root)?,
+                "settings":self.settings.lock().unwrap().clone(),
+                "version":env!("CARGO_PKG_VERSION")
+            })),
+            "preferences" => {
+                store(&self.root.join("preferences"), &self.key, &p)?;
+                *self.settings.lock().unwrap() = p;
+                self.cleanup(false)?;
+                Ok(Value::Null)
+            }
+            "clear" => {
+                self.cleanup(true)?;
+                Ok(Value::Null)
+            }
+            "quicklook" => self.quicklook(chat, num(&p["id"]), p["convert"] == true),
+            "profiles" => Ok(self.profiles(chat)),
+            "chooseBackup" | "removeBackup" | "scheduleBackup" => self.backup(op, &p),
+            "check" => update::check(),
+            "install" => {
+                ensure!(!self.busy(), "Pause transfers before updating");
+                update::install(string(&p["version"]))?;
+                Ok(Value::Null)
+            }
+            _ => self.transfers(op, &p),
+        }
+    }
+}
+#[tauri::command]
+async fn drive(
+    core: tauri::State<'_, Arc<Core>>,
+    op: String,
+    p: Value,
+) -> std::result::Result<Value, String> {
+    let state = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || state.api(&op, p).map_err(|e| format!("{e:#}")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+static UI_READY: AtomicU64 = AtomicU64::new(0);
+fn main() {
+    let smoke = std::env::args().any(|v| v == "--smoke-test");
+    let test_root = smoke.then(|| tempfile::tempdir().expect("isolated smoke data"));
+    let thumbs = Arc::new(tokio::sync::Semaphore::new(3));
+    let previews = Arc::new(tokio::sync::Semaphore::new(4));
+    tauri::Builder::default()
+        .setup(move |app| {
+            let lib = app.path().resource_dir()?.join("bin/libtdjson.dylib");
+            let root = if let Some(tmp) = test_root {
+                let root = tmp.path().to_owned();
+                app.manage(tmp);
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    for _ in 0..150 {
+                        if UI_READY.load(Ordering::Relaxed) == 1 {
+                            println!("Native shell ready");
+                            app_handle.exit(0);
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    app_handle.exit(1)
+                });
+                root
+            } else {
+                app.path().app_data_dir()?
+            };
+            let core = Core::init(root, lib)?;
+            app.manage(core.clone());
+            let bg = core.clone();
+            std::thread::spawn(move || loop {
+                let _ = bg.cleanup(false);
+                std::thread::sleep(Duration::from_secs(120));
+            });
+            let scheduler = core.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(60));
+                scheduler.scheduled();
+            });
+            let worker = core.clone();
+            std::thread::spawn(move || loop {
+                worker.tick();
+                std::thread::sleep(Duration::from_millis(400));
+            });
+            Ok(())
+        })
+        .on_window_event(|w, e| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = e {
+                *w.state::<Arc<Core>>().dropped.lock().unwrap() = paths.clone();
+                let _ = w.emit("local-drop", ());
+            }
+        })
+        .register_asynchronous_uri_scheme_protocol("media", move |ctx, req, reply| {
+            let c = ctx.app_handle().state::<Arc<Core>>().inner().clone();
+            let slots = if req.uri().path().ends_with("/thumb") {
+                thumbs.clone()
+            } else {
+                previews.clone()
+            };
+            tauri::async_runtime::spawn(async move {
+                let permit = slots.acquire_owned().await.unwrap();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _permit = permit;
+                    let res = c.media(req).unwrap_or_else(|_| {
+                        tauri::http::Response::builder()
+                            .status(422)
+                            .body(vec![])
+                            .unwrap()
+                    });
+                    reply.respond(res);
+                });
+            });
+        })
+        .invoke_handler(tauri::generate_handler![drive])
+        .build(tauri::generate_context!())
+        .expect("Cannot start TeleDrive")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                let c = app.state::<Arc<Core>>();
+                if c.settings.lock().unwrap()["exit"] == true {
+                    let _ = c.cleanup(true);
+                }
+                let _ = c.td.call(json!({"@type":"close"}));
+            }
+        });
+}
+
+#[cfg(test)]
+mod workflows;
