@@ -6,7 +6,17 @@ Browse, preview, and manage files in your existing [TeleDrive](https://github.co
 
 Requires **macOS 13 or later** on an **Apple silicon Mac (M1 or newer)**.
 
-1. [Download TeleDrive v0.1.0 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.0/TeleDrive-0.1.0-macOS-arm64.dmg). Sign in to GitHub with access to this private repository.
+### Terminal
+
+For a fresh install in `~/Applications`, run the following command. The installer checks the archive checksum and leaves existing installations untouched.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/teledrive/main/install.sh | sh
+```
+
+### Manual install
+
+1. [Download TeleDrive v0.1.0 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.0/TeleDrive-0.1.0-macOS-arm64.dmg).
 2. Open the `.dmg` and drag **TeleDrive** into **Applications**.
 3. Eject the disk image and open **TeleDrive** from **Applications**.
 
