@@ -546,26 +546,44 @@ const heic = (f) =>
   /\.hei[cf]$/i.test(f.local?.name || f.url || f.name) ||
   /hei[cf]/.test(f.local?.type);
 function step(by) {
-  preview(
-    visible[(visible.indexOf(current) + by + visible.length) % visible.length],
-  );
+  const count = galleryItems.length;
+  if (count > 1) preview(galleryItems[(galleryIndex + by + count) % count]);
 }
 async function preview(f) {
+  if (!f) return;
+  disposePreview();
+  if (
+    !viewer.open ||
+    !galleryItems.includes(f) ||
+    (f.type === 0 && current?.type !== 0)
+  ) {
+    galleryItems =
+      f.type === 0
+        ? visible.filter((item) => item.type === 0)
+        : visible.slice();
+    if (!galleryItems.includes(f)) galleryItems = [f];
+  }
   current = f;
-  viewer.innerHTML = `<div class="row"><button title="Close">${icon("x")}</button><strong>${esc(f.name)}</strong>
- ${f.type === 0 ? '<button id="zoom" title="Actual size">' + icon("zoom-in") + "</button>" : ""}
+  galleryIndex = galleryItems.indexOf(f);
+  viewer.classList.toggle("gallery", f.type === 0);
+  const single = galleryItems.length === 1 ? "disabled" : "";
+  viewer.innerHTML = `<div class="row" data-tauri-drag-region="deep"><button id="closeViewer" title="Close (Esc)" aria-label="Close">${icon("x")}</button><strong title="${esc(f.name)}">${esc(f.name)}</strong>
  ${native ? '<button id="quickLook" title="Quick Look · temporary full file">' + icon("external-link") + "</button>" : ""}
  <button id="mark" title="Favorite">${icon("star")}</button><button id="save" title="Download">${icon("download")}</button></div>
- <div class="stage"><button title="Previous">${icon("chevron-left")}</button><div class="canvas">Loading…</div><button title="Next">${icon("chevron-right")}</button></div>
- <footer>${visible.indexOf(f) + 1} / ${visible.length} &nbsp; · &nbsp; ${esc(f.name.split(".").pop().toUpperCase())} &nbsp; · &nbsp; ${bytes(f.size)} &nbsp; · &nbsp; ${date(f.added)}</footer>`;
-  draw();
+ <div class="stage"><button title="Previous" ${single}>${icon("chevron-left")}</button><div class="canvas">Loading…</div><button title="Next" ${single}>${icon("chevron-right")}</button></div>
+ ${f.type === 0 ? galleryControls() : ""}
+ <footer>${galleryIndex + 1} / ${galleryItems.length} &nbsp; · &nbsp; ${esc(f.name.split(".").pop().toUpperCase())} &nbsp; · &nbsp; ${bytes(f.size)} &nbsp; · &nbsp; ${date(f.added)}</footer>`;
+  if (f.type === 0) setupGallery();
+  lucide.createIcons({ root: viewer });
   if (!viewer.open) viewer.showModal();
-  $("#viewer button").onclick = () => viewer.close();
-  $(".stage button").onclick = () => step(-1);
-  $(".stage button:last-child").onclick = () => step(1);
+  $("#closeViewer").onclick = () => viewer.close();
+  $("#closeViewer").focus({ preventScroll: true });
+  $(".stage > button:first-child").onclick = () => step(-1);
+  $(".stage > button:last-child").onclick = () => step(1);
   $("#save").onclick = () => download(f);
   if (native) $("#quickLook").onclick = () => quickLook(f, false);
-  const mark = () => ($("#mark svg").style.fill = f.fav ? "#ffce43" : "none");
+  const star = $("#mark svg");
+  const mark = () => (star.style.fill = f.fav ? "#ffce43" : "none");
   mark();
   $("#mark").onclick = () => {
     if (native) {
@@ -577,6 +595,7 @@ async function preview(f) {
   };
   const el = $(".canvas");
   function fallback() {
+    if (!el.isConnected || !viewer.open) return;
     el.innerHTML =
       '<div class="generic">' +
       icon(groups.Categories[types[f.type]]) +
@@ -602,10 +621,13 @@ async function preview(f) {
       const img = new Image();
       img.alt = f.name;
       img.onerror = fallback;
-      img.src = !native && heic(f) ? await decode(f) : f.url;
-      el.replaceChildren(img);
-      img.onclick = () => img.classList.toggle("zoom");
-      if (el.isConnected) $("#zoom").onclick = img.onclick;
+      img.onload = () => {
+        if (!el.isConnected || !viewer.open) return;
+        if (!img.naturalWidth || !img.naturalHeight) return fallback();
+        photoView = mountPhoto(el, img);
+      };
+      const src = !native && heic(f) ? await decode(f) : f.url;
+      if (el.isConnected && viewer.open) img.src = src;
     } else if (f.type === 1 || f.type === 2) {
       const tag = f.type === 1 ? "video" : "audio";
       el.innerHTML =
@@ -638,7 +660,12 @@ async function preview(f) {
   }
 }
 viewer.onclose = () => {
+  if (viewer.open) return;
+  disposePreview();
+  galleryItems = [];
+  if (viewer.classList.contains("expanded")) toggleGalleryFullscreen();
   const prev = current;
+  current = null;
   viewer.replaceChildren();
   render();
   const idx = visible.indexOf(prev);
@@ -669,6 +696,12 @@ document.addEventListener("keydown", (e) => {
   }
   if (viewer.open) {
     if (e.target.matches("video,audio")) return;
+    if (photoView?.key(e)) return;
+    if (e.key === "Escape" && viewer.classList.contains("expanded")) {
+      e.preventDefault();
+      toggleGalleryFullscreen();
+      return;
+    }
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
       e.preventDefault();
       step(e.key === "ArrowLeft" ? -1 : 1);

@@ -234,11 +234,14 @@ fn app_startup() {
     let cmd = std::process::Command::new(
         "target/release/bundle/macos/TeleDrive.app/Contents/MacOS/teledrive",
     )
-    .arg("--smoke-test")
+    .args(["--smoke-test", "--window-test", "--configured-test"])
     .output()
     .unwrap();
     assert!(
-        cmd.status.success() && String::from_utf8_lossy(&cmd.stdout).contains("Native shell ready"),
+        cmd.status.success()
+            && String::from_utf8_lossy(&cmd.stdout).contains("Telegram client stopped")
+            && String::from_utf8_lossy(&cmd.stdout).contains("Native shell ready")
+            && String::from_utf8_lossy(&cmd.stdout).contains("Window maximize and restore passed"),
         "{}",
         String::from_utf8_lossy(&cmd.stderr)
     );

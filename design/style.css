@@ -720,13 +720,6 @@ dialog::backdrop {
   object-fit: contain;
   border: none;
 }
-.canvas img.zoom {
-  width: auto;
-  height: auto;
-  max-width: none;
-  top: 0;
-  left: 0;
-}
 .canvas .art {
   position: relative;
   width: 500px;
@@ -1003,4 +996,154 @@ select {
 .status {
   color: #1574ed;
   background: #e1eeff;
+}
+
+.windowActions,
+.photoTools,
+.filmstrip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.windowActions {
+  gap: 4px;
+}
+#viewer .row strong {
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+#viewer .stage {
+  grid-template-columns: 50px minmax(0, 1fr) 50px;
+  grid-template-rows: minmax(0, 1fr);
+}
+#viewer .stage > button {
+  justify-self: center;
+  border-radius: 50%;
+  width: 38px;
+  height: 38px;
+}
+.stage > button svg.lucide {
+  width: 23px;
+  height: 23px;
+}
+#viewer .stage > button:disabled {
+  visibility: hidden;
+}
+#viewer.expanded {
+  width: 100vw;
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  border-radius: 0;
+  margin: 0;
+}
+.desktop #viewer.expanded .row {
+  padding-left: 84px;
+}
+#viewer.gallery {
+  background: #101217;
+}
+#viewer.gallery .stage {
+  background: #0a0c10;
+}
+#viewer.gallery footer {
+  font-size: 12px;
+  height: 36px;
+  color: #aeb7c9;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.photoCanvas {
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.photoCanvas img {
+  max-width: none;
+  max-height: none;
+  flex: none;
+  position: static;
+  pointer-events: none;
+  transform-origin: center;
+}
+.photoTools {
+  flex: none;
+  gap: 5px;
+  padding: 9px 0;
+  font-variant-numeric: tabular-nums;
+}
+.photoTools > span {
+  width: 1px;
+  height: 16px;
+  margin: 0 6px;
+  background: #ffffff26;
+}
+.photoTools button {
+  font-size: 13px;
+  height: 32px;
+  min-width: 34px;
+}
+.photoTools button:disabled {
+  opacity: 0.38;
+}
+#fitPhoto {
+  width: 64px;
+  background: #ffffff10;
+}
+#fitPhoto.fitted {
+  color: #86b8ff;
+}
+.filmstrip {
+  gap: 5px;
+  flex: none;
+  padding: 0 14px;
+}
+#viewer .filmstrip button {
+  border-radius: 8px;
+  width: min(6.7vw, 62px);
+  height: min(5.1vw, 45px);
+  background: #262d38;
+  overflow: hidden;
+  padding: 0;
+  opacity: 0.64;
+  transition: opacity 0.15s;
+}
+#viewer .filmstrip button:hover {
+  opacity: 1;
+}
+#viewer .filmstrip button[aria-current="true"] {
+  outline: 2px solid #7bb4ff;
+  outline-offset: 1px;
+  opacity: 1;
+}
+.filmstrip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+@media (max-height: 600px) {
+  #viewer .row {
+    height: 42px;
+  }
+  #viewer.gallery footer {
+    height: 29px;
+  }
+  .photoTools {
+    padding: 5px 0;
+  }
+  #viewer .filmstrip button {
+    height: 29px;
+    width: 42px;
+  }
+}
+@media (max-width: 600px) {
+  #viewer .stage {
+    grid-template-columns: 34px minmax(0, 1fr) 34px;
+  }
+  #viewer .stage > button {
+    width: 30px;
+  }
 }

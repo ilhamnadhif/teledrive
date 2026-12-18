@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/teledrive/main/install.
 
 ### Manual install
 
-1. [Download TeleDrive v0.1.3 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.3/TeleDrive-0.1.3-macOS-arm64.dmg).
+1. [Download TeleDrive v0.1.4 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.4/TeleDrive-0.1.4-macOS-arm64.dmg).
 2. Open the `.dmg` and drag **TeleDrive** into **Applications**.
 3. Eject the disk image and open **TeleDrive** from **Applications**.
 
@@ -29,6 +29,12 @@ This build is not notarized by Apple, so macOS may display a warning on first la
 3. Select your existing private channel and click **Scan existing drive**. If your files are encrypted, enter your recovery passphrase when prompted.
 
 The first scan is read-only. Check your files and folders before enabling changes.
+
+## Photo gallery
+
+Click a photo to browse nearby images. Use the thumbnail strip or the left and right arrow keys. Zoom with **+** and **−**, the scroll wheel, or a trackpad pinch. Drag the image to pan. Press **0** to fit, **1** for actual size, **R** to rotate the preview, and **F** for full screen. Press **Esc** to leave full screen or close the viewer.
+
+Double-click the title bar or click the diagonal arrows in the toolbar to maximize or restore the window.
 
 ## Update
 

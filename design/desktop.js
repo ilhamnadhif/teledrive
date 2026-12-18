@@ -53,9 +53,9 @@ function formStep(
   clearInterval(scanInterval);
   if (!login.open) login.showModal();
   const [step, i, title] = screens[key];
-  login.innerHTML = `<div class="scene" data-tauri-drag-region><div class="brand">${$(".brand svg").outerHTML}TeleDrive</div>
+  login.innerHTML = `<div class="scene" data-tauri-drag-region="deep"><div class="brand">${$(".brand svg").outerHTML}TeleDrive</div>
  <div class="steps">${flow.map((n, k) => `<div class="${step === k ? "here" : ""}"><b>${k < step ? icon("check") : k + 1}</b>${n}</div>`).join("")}</div></div>
- <div class="onboard"><div class="between" data-tauri-drag-region>${back ? `<button type="button" id="loginBack">${icon("chevron-left")}Back</button>` : ""}<small>Telegram · macOS</small><button id="loginUpdate" title="Check for updates">${icon("refresh-cw")}</button></div>
+ <div class="onboard"><div class="between" data-tauri-drag-region="deep">${back ? `<button type="button" id="loginBack">${icon("chevron-left")}Back</button>` : ""}<small>Telegram · macOS</small><div class="windowActions"><button id="loginUpdate" title="Check for updates">${icon("refresh-cw")}</button>${windowButton()}</div></div>
  <form class="step step-${key}">${key === "qr" ? "" : `<div class="stamp">${icon(i)}</div>`}<h1>${esc(titleOverride || title)}</h1><p>${esc(desc)}</p>${body}
  <small role="alert" class="nativeError"></small>
  ${label ? `<button class="primary">${label} ${icon("arrow-right")}</button>` : ""}
@@ -64,6 +64,7 @@ function formStep(
   draw();
   const form = $("#login form");
   $("#loginUpdate").onclick = guard(checkUpdate);
+  attachWindowButton(login);
   async function run(action) {
     if (form.hasAttribute("aria-busy")) return;
     form.setAttribute("aria-busy", "true");
@@ -853,8 +854,53 @@ async function refreshJobs() {
   if (changed || completed) render();
   else progress();
 }
+function windowButton() {
+  if (!window.__TAURI__?.window) return "";
+  return (
+    '<button type="button" class="windowZoom" aria-label="Maximize window" title="Maximize window">' +
+    icon("maximize-2") +
+    "</button>"
+  );
+}
+async function refreshWindowButtons() {
+  const win = window.__TAURI__?.window?.getCurrentWindow();
+  if (!win) return;
+  const full = await win.isFullscreen();
+  const maximized = full || (await win.isMaximized());
+  const label = full
+    ? "Exit full screen"
+    : maximized
+      ? "Restore window"
+      : "Maximize window";
+  document.querySelectorAll(".windowZoom").forEach((button) => {
+    if (button.dataset.mode === label) return;
+    button.title = button.dataset.mode = label;
+    button.setAttribute("aria-label", label);
+    button.innerHTML = icon(maximized ? "minimize-2" : "maximize-2");
+    lucide.createIcons({ root: button });
+  });
+}
+function attachWindowButton(parent) {
+  const button = parent.querySelector(".windowZoom");
+  if (!button) return;
+  button.onclick = guard(async () => {
+    const win = window.__TAURI__.window.getCurrentWindow();
+    if (await win.isFullscreen()) await win.setFullscreen(false);
+    else await win.toggleMaximize();
+    await refreshWindowButtons();
+  });
+  guard(refreshWindowButtons)();
+}
 if (native) {
   document.body.classList.add("desktop");
+  const header = $("main header");
+  header.insertAdjacentHTML("beforeend", windowButton());
+  attachWindowButton(header);
+  let resizeTimer;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(guard(refreshWindowButtons), 120);
+  });
   login.oncancel = (e) => e.preventDefault();
   login.onclick = null;
   login.onclose = null;

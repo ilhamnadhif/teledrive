@@ -32,9 +32,27 @@ pub struct Td {
     switching: Mutex<()>,
 }
 struct Client {
-    tx: mpsc::Sender<String>,
+    tx: Mutex<Option<mpsc::Sender<String>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     inbox: Arc<Mutex<Inbox>>,
     counter: AtomicU64,
+}
+impl Client {
+    fn shutdown(&self) {
+        // Serialize shutdown and reject new requests before draining the queue.
+        // td_json_client_destroy waits for the native scheduler on the receive thread.
+        let mut worker = self.worker.lock().unwrap();
+        self.tx.lock().unwrap().take();
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
+        }
+        self.inbox.lock().unwrap().pending.clear();
+    }
+}
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 fn dispatch(inbox: &mut Inbox, v: Value) {
     if let Some(id) = v["@extra"].as_u64() {
@@ -92,7 +110,7 @@ impl Td {
         let (tx, rx) = mpsc::channel::<String>();
         let inbox = Arc::new(Mutex::new(Inbox::default()));
         let shared = inbox.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("td-receive".into())
             .spawn(move || unsafe {
                 let _library = lib;
@@ -123,7 +141,8 @@ impl Td {
             })?;
         let td = Self {
             client: RwLock::new(Arc::new(Client {
-                tx,
+                tx: Mutex::new(Some(tx)),
+                worker: Mutex::new(Some(worker)),
                 inbox,
                 counter: AtomicU64::new(1),
             })),
@@ -136,16 +155,30 @@ impl Td {
     fn current(&self) -> Arc<Client> {
         self.client.read().unwrap().clone()
     }
+    pub fn shutdown(&self) {
+        let _gate = self.switching.lock().unwrap();
+        self.current().shutdown();
+    }
     pub fn call(&self, mut v: Value) -> Result<Value> {
         let client = self.current();
         let id = client.counter.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        client.inbox.lock().unwrap().pending.insert(id, tx);
         v["@extra"] = json!(id);
-        client.tx.send(v.to_string())?;
-        let r = rx.recv_timeout(Duration::from_secs(90)).map_err(|_| {
+        {
+            let sender = client.tx.lock().unwrap();
+            let sender = sender.as_ref().context("Telegram is closing")?;
+            client.inbox.lock().unwrap().pending.insert(id, tx);
+            if sender.send(v.to_string()).is_err() {
+                client.inbox.lock().unwrap().pending.remove(&id);
+                bail!("Telegram client stopped");
+            }
+        }
+        let r = rx.recv_timeout(Duration::from_secs(90)).map_err(|err| {
             client.inbox.lock().unwrap().pending.remove(&id);
-            anyhow!("Telegram request timed out")
+            match err {
+                mpsc::RecvTimeoutError::Timeout => anyhow!("Telegram request timed out"),
+                mpsc::RecvTimeoutError::Disconnected => anyhow!("Telegram is closing"),
+            }
         })?;
         ensure!(r["@type"] != "error", "{}", string(&r["message"]));
         Ok(r)
@@ -153,7 +186,13 @@ impl Td {
     pub fn configure(&self, root: &Path, creds: &Value, key: &[u8]) -> Result<()> {
         self.configure_dc(root, creds, key, false)
     }
-    fn configure_dc(&self, root: &Path, creds: &Value, key: &[u8], test_dc: bool) -> Result<()> {
+    pub(crate) fn configure_dc(
+        &self,
+        root: &Path,
+        creds: &Value,
+        key: &[u8],
+        test_dc: bool,
+    ) -> Result<()> {
         let fresh = !root.join("db").try_exists()?;
         self.call(json!({"@type":"setTdlibParameters","use_test_dc":test_dc,"database_directory":root.join("db"),"files_directory":root.join("td-cache"),"database_encryption_key":STANDARD.encode(key),"use_file_database":true,"use_chat_info_database":true,"use_message_database":true,"api_id":num(&creds["id"]),"api_hash":creds["hash"],"system_language_code":"en","device_model":"Mac","system_version":"macOS","application_version":env!("CARGO_PKG_VERSION")}))?;
         self.current().inbox.lock().unwrap().fresh_database = fresh;
@@ -179,6 +218,7 @@ impl Td {
             );
             std::thread::sleep(Duration::from_millis(30));
         }
+        self.current().shutdown();
         let (signed_in, disposable) = {
             let client = self.current();
             let inbox = client.inbox.lock().unwrap();
@@ -336,7 +376,7 @@ impl Td {
             ..Inbox::default()
         }));
         let shared = inbox.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             for body in rx {
                 let v: Value = serde_json::from_str(&body).unwrap();
                 let extra = v["@extra"].clone();
@@ -347,7 +387,8 @@ impl Td {
         });
         Self {
             client: RwLock::new(Arc::new(Client {
-                tx,
+                tx: Mutex::new(Some(tx)),
+                worker: Mutex::new(Some(worker)),
                 inbox,
                 counter: AtomicU64::new(1),
             })),
@@ -369,6 +410,42 @@ mod tests {
         assert_eq!(info["next"], "authenticationCodeTypeSms");
         assert_eq!(info["timeout"], 12);
         assert!(!info.to_string().contains("62812345"));
+    }
+    #[test]
+    fn shutdown_joins_even_with_outstanding_requests() {
+        let td = Td::new(Path::new("bin/libtdjson.dylib")).unwrap();
+        let client = td.current();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let _ = td.call(json!({"@type":"getAuthorizationState"}));
+                });
+            }
+            td.shutdown();
+        });
+        td.shutdown();
+        assert!(client.worker.lock().unwrap().is_none());
+        assert!(client.inbox.lock().unwrap().pending.is_empty());
+        assert!(td.refresh_auth().is_err());
+    }
+    #[test]
+    fn shutdown_configured_client_reopens_cleanly() {
+        let root = tempfile::tempdir().unwrap();
+        for _ in 0..3 {
+            let td = Td::new(Path::new("bin/libtdjson.dylib")).unwrap();
+            td.configure_dc(
+                root.path(),
+                &json!({"id":1,"hash":"0".repeat(32)}),
+                &[7; 32],
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                td.refresh_auth().unwrap()["state"],
+                "authorizationStateWaitPhoneNumber"
+            );
+            td.shutdown();
+        }
     }
     #[test]
     fn native_client() {

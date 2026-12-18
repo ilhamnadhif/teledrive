@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="style.css" />
     <script src="assets/lucide.js"></script>
     <link rel="stylesheet" href="drive.css" />
+    <script src="gallery.js" defer></script>
     <script src="app.js" defer></script>
     <script src="drive.js" defer></script>
     <script src="login.js" defer></script>
@@ -16,7 +17,7 @@
   </head>
   <body>
     <aside>
-      <div class="lights" data-tauri-drag-region><i></i><i></i><i></i></div>
+      <div class="lights" data-tauri-drag-region="deep"><i></i><i></i><i></i></div>
       <div class="brand">
         <svg viewBox="0 0 40 40" width="36" height="36" aria-hidden="true">
           <defs>
@@ -43,7 +44,7 @@
       </div>
     </aside>
     <main>
-      <header data-tauri-drag-region>
+      <header data-tauri-drag-region="deep">
         <button id="sidebar" title="Toggle sidebar">
           <i data-lucide="panel-left"></i>
         </button>

@@ -293,6 +293,33 @@ async fn drive(
         .await
         .map_err(|e| e.to_string())?
 }
+fn smoke_window(app: &tauri::AppHandle) -> Result<()> {
+    let window = app.get_webview_window("main").context("No main window")?;
+    ensure!(
+        window.is_resizable()? && window.is_maximizable()?,
+        "Window cannot be maximized"
+    );
+    let initial = window.is_maximized()?;
+    for maximize in [!initial, initial] {
+        if maximize {
+            window.maximize()?;
+        } else {
+            window.unmaximize()?;
+        }
+        for _ in 0..45 {
+            if window.is_maximized()? == maximize {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        ensure!(
+            window.is_maximized()? == maximize,
+            "Window did not change state"
+        );
+    }
+    println!("Window maximize and restore passed");
+    Ok(())
+}
 static UI_READY: AtomicU64 = AtomicU64::new(0);
 fn main() {
     let smoke = std::env::args().any(|v| v == "--smoke-test");
@@ -309,6 +336,13 @@ fn main() {
                 std::thread::spawn(move || {
                     for _ in 0..150 {
                         if UI_READY.load(Ordering::Relaxed) == 1 {
+                            if std::env::args().any(|v| v == "--window-test") {
+                                if let Err(e) = smoke_window(&app_handle) {
+                                    eprintln!("{e}");
+                                    app_handle.exit(1);
+                                    return;
+                                }
+                            }
                             println!("Native shell ready");
                             app_handle.exit(0);
                             return;
@@ -322,6 +356,15 @@ fn main() {
                 app.path().app_data_dir()?
             };
             let core = Core::init(root, lib)?;
+            if smoke && std::env::args().any(|v| v == "--configured-test") {
+                // Synthetic, unauthenticated TDLib instance in the smoke test tempdir.
+                core.td.configure_dc(
+                    &core.root,
+                    &json!({"id":1,"hash":"0".repeat(32)}),
+                    &core.key,
+                    true,
+                )?;
+            }
             if !smoke {
                 if let Ok(exe) = tauri::process::current_binary(&app.env()) {
                     std::thread::spawn(move || {
@@ -379,13 +422,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![drive])
         .build(tauri::generate_context!())
         .expect("Cannot start TeleDrive")
-        .run(|app, event| {
+        .run(move |app, event| {
             if let tauri::RunEvent::Exit = event {
                 let c = app.state::<Arc<Core>>();
                 if c.settings.lock().unwrap()["exit"] == true {
                     let _ = c.cleanup(true);
                 }
-                let _ = c.td.call(json!({"@type":"close"}));
+                c.td.shutdown();
+                if smoke {
+                    println!("Telegram client stopped");
+                }
             }
         });
 }
