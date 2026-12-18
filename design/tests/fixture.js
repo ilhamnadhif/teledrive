@@ -17,6 +17,12 @@ const desktopFixture = {
   locked: 0,
   broken: 0,
 };
+const setupFixture = new URLSearchParams(location.search).has("login");
+let fixtureAuth = {
+  state: setupFixture
+    ? "authorizationStateWaitPhoneNumber"
+    : "authorizationStateReady",
+};
 window.__TAURI__ = {
   event: { listen() {} },
   core: {
@@ -25,7 +31,39 @@ window.__TAURI__ = {
         case "shown":
           return null;
         case "auth":
-          return { state: "authorizationStateReady" };
+          return fixtureAuth;
+        case "phone":
+          if (!/^\+[1-9]\d{4,14}$/.test(p.value))
+            throw Error("PHONE_NUMBER_INVALID");
+          fixtureAuth = {
+            state: "authorizationStateWaitCode",
+            delivery: "authenticationCodeTypeTelegramMessage",
+            ending: p.value.slice(-4),
+            length: 5,
+            next: "authenticationCodeTypeSms",
+            timeout: 3,
+          };
+          break;
+        case "resend":
+          fixtureAuth = {
+            ...fixtureAuth,
+            delivery: "authenticationCodeTypeSms",
+            next: null,
+            timeout: 0,
+          };
+          break;
+        case "qr":
+          fixtureAuth = {
+            state: "authorizationStateWaitOtherDeviceConfirmation",
+          };
+          break;
+        case "leaveQr":
+          fixtureAuth = { state: "authorizationStateWaitPhoneNumber" };
+          return fixtureAuth;
+        case "code":
+          if (p.value !== "demo") throw Error("PHONE_CODE_INVALID");
+          fixtureAuth = { state: "authorizationStateReady" };
+          break;
         case "stats":
           return {
             version: "UI fixture",

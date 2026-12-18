@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/teledrive/main/install.
 
 ### Manual install
 
-1. [Download TeleDrive v0.1.2 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.2/TeleDrive-0.1.2-macOS-arm64.dmg).
+1. [Download TeleDrive v0.1.3 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.3/TeleDrive-0.1.3-macOS-arm64.dmg).
 2. Open the `.dmg` and drag **TeleDrive** into **Applications**.
 3. Eject the disk image and open **TeleDrive** from **Applications**.
 
@@ -25,7 +25,7 @@ This build is not notarized by Apple, so macOS may display a warning on first la
 ## Connect your drive
 
 1. On **Connect Telegram**, click **How do I get my API ID and hash?** for instructions in English or Bahasa Indonesia. Copy both values from [Telegram’s API development tools](https://my.telegram.org/apps) into TeleDrive.
-2. Sign in with your phone number or scan the QR code with Telegram.
+2. Choose your country and enter your phone number, or sign in by QR. Check the delivery method shown on the verification screen. Use **Back** to change your number. **Resend** is available only when Telegram offers another delivery method and the countdown ends.
 3. Select your existing private channel and click **Scan existing drive**. If your files are encrypted, enter your recovery passphrase when prompted.
 
 The first scan is read-only. Check your files and folders before enabling changes.

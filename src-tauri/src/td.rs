@@ -19,12 +19,19 @@ type DocumentIds = (i64, i64, u64);
 struct Inbox {
     pending: HashMap<u64, mpsc::Sender<Value>>,
     auth: Value,
+    authorized: bool,
+    fresh_database: bool,
     chats: HashMap<i64, String>,
     sends: HashMap<(i64, i64), Value>,
     progress: HashMap<i64, u64>,
     file_ids: HashMap<DocumentKey, DocumentIds>,
 }
 pub struct Td {
+    client: RwLock<Arc<Client>>,
+    library: PathBuf,
+    switching: Mutex<()>,
+}
+struct Client {
     tx: mpsc::Sender<String>,
     inbox: Arc<Mutex<Inbox>>,
     counter: AtomicU64,
@@ -37,7 +44,10 @@ fn dispatch(inbox: &mut Inbox, v: Value) {
         return;
     }
     match string(&v["@type"]) {
-        "updateAuthorizationState" => inbox.auth = v["authorization_state"].clone(),
+        "updateAuthorizationState" => {
+            inbox.auth = v["authorization_state"].clone();
+            inbox.authorized |= inbox.auth["@type"] == "authorizationStateReady";
+        }
         "updateNewChat" => {
             let c = &v["chat"];
             if c["type"]["is_channel"] == true {
@@ -112,33 +122,111 @@ impl Td {
                 destroy(client);
             })?;
         let td = Self {
-            tx,
-            inbox,
-            counter: AtomicU64::new(1),
+            client: RwLock::new(Arc::new(Client {
+                tx,
+                inbox,
+                counter: AtomicU64::new(1),
+            })),
+            library: path.to_owned(),
+            switching: Mutex::new(()),
         };
         td.call(json!({"@type":"setLogVerbosityLevel","new_verbosity_level":0}))?;
         Ok(td)
     }
+    fn current(&self) -> Arc<Client> {
+        self.client.read().unwrap().clone()
+    }
     pub fn call(&self, mut v: Value) -> Result<Value> {
-        let id = self.counter.fetch_add(1, Ordering::Relaxed);
+        let client = self.current();
+        let id = client.counter.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.inbox.lock().unwrap().pending.insert(id, tx);
+        client.inbox.lock().unwrap().pending.insert(id, tx);
         v["@extra"] = json!(id);
-        self.tx.send(v.to_string())?;
+        client.tx.send(v.to_string())?;
         let r = rx.recv_timeout(Duration::from_secs(90)).map_err(|_| {
-            self.inbox.lock().unwrap().pending.remove(&id);
+            client.inbox.lock().unwrap().pending.remove(&id);
             anyhow!("Telegram request timed out")
         })?;
         ensure!(r["@type"] != "error", "{}", string(&r["message"]));
         Ok(r)
     }
     pub fn configure(&self, root: &Path, creds: &Value, key: &[u8]) -> Result<()> {
-        self.call(json!({"@type":"setTdlibParameters","database_directory":root.join("db"),"files_directory":root.join("td-cache"),"database_encryption_key":STANDARD.encode(key),"use_file_database":true,"use_chat_info_database":true,"use_message_database":true,"api_id":num(&creds["id"]),"api_hash":creds["hash"],"system_language_code":"en","device_model":"Mac","system_version":"macOS","application_version":env!("CARGO_PKG_VERSION")}))?;
+        self.configure_dc(root, creds, key, false)
+    }
+    fn configure_dc(&self, root: &Path, creds: &Value, key: &[u8], test_dc: bool) -> Result<()> {
+        let fresh = !root.join("db").try_exists()?;
+        self.call(json!({"@type":"setTdlibParameters","use_test_dc":test_dc,"database_directory":root.join("db"),"files_directory":root.join("td-cache"),"database_encryption_key":STANDARD.encode(key),"use_file_database":true,"use_chat_info_database":true,"use_message_database":true,"api_id":num(&creds["id"]),"api_hash":creds["hash"],"system_language_code":"en","device_model":"Mac","system_version":"macOS","application_version":env!("CARGO_PKG_VERSION")}))?;
+        self.current().inbox.lock().unwrap().fresh_database = fresh;
         Ok(())
     }
+    // TDLib does not accept setAuthenticationPhoneNumber while a QR token is active.
+    // Close only a pending QR challenge. Never log out or destroy an authorized client.
+    pub fn leave_qr(&self, root: &Path, creds: &Value, key: &[u8], test_dc: bool) -> Result<()> {
+        let _gate = self.switching.lock().unwrap();
+        if self.refresh_auth()?["state"] != "authorizationStateWaitOtherDeviceConfirmation" {
+            return Ok(());
+        }
+        let fresh = Self::new(&self.library)?;
+        let pending = tempfile::Builder::new()
+            .prefix(".qr-pending-")
+            .tempdir_in(root)?;
+        self.call(json!({"@type":"close"}))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.auth()["state"] != "authorizationStateClosed" {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "Reopen TeleDrive to finish changing sign-in method."
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let (signed_in, disposable) = {
+            let client = self.current();
+            let inbox = client.inbox.lock().unwrap();
+            (inbox.authorized, inbox.fresh_database)
+        };
+        // If a scan succeeded while Back was being pressed, reopen that session.
+        if signed_in {
+            fresh.configure_dc(root, creds, key, test_dc)?;
+            *self.client.write().unwrap() = fresh.current();
+            return Ok(());
+        }
+        let db = root.join("db");
+        fs::rename(&db, pending.path().join("db"))?;
+        if let Err(e) = fresh.configure_dc(root, creds, key, test_dc) {
+            let saved = pending.keep();
+            if db.exists() {
+                fs::rename(&db, saved.join("incomplete"))?;
+            }
+            fs::rename(saved.join("db"), &db)?;
+            return Err(e);
+        }
+        // Only discard an unauthenticated attempt created by this process.
+        if !disposable {
+            let _ = pending.keep();
+        }
+        *self.client.write().unwrap() = fresh.current();
+        Ok(())
+    }
+    pub fn refresh_auth(&self) -> Result<Value> {
+        let state = self.call(json!({"@type":"getAuthorizationState"}))?;
+        Ok(Self::auth_details(&state))
+    }
     pub fn auth(&self) -> Value {
-        let v = self.inbox.lock().unwrap().auth.clone();
+        let v = self.current().inbox.lock().unwrap().auth.clone();
+        Self::auth_details(&v)
+    }
+    fn auth_details(v: &Value) -> Value {
         let mut out = json!({"state":v["@type"]});
+        if let Some(info) = v.get("code_info") {
+            out["delivery"] = info["type"]["@type"].clone();
+            out["length"] = info["type"]["length"].clone();
+            out["next"] = info["next_type"]["@type"].clone();
+            out["timeout"] = json!(num(&info["timeout"]).max(0));
+            let phone = string(&info["phone_number"]);
+            if phone.len() >= 6 && phone.is_ascii() {
+                out["ending"] = json!(&phone[phone.len() - 4..]);
+            }
+        }
         if let Some(s) = v["link"].as_str() {
             if let Ok(code) = qrcode::QrCode::new(s.as_bytes()) {
                 out["qr"] =
@@ -158,7 +246,8 @@ impl Td {
                 }
             }
         }
-        let b = self.inbox.lock().unwrap();
+        let client = self.current();
+        let b = client.inbox.lock().unwrap();
         let mut channels: Vec<_> = b
             .chats
             .iter()
@@ -174,7 +263,7 @@ impl Td {
     // while the persistent encrypted cache keeps serving already-read ranges.
     pub fn document(&self, chat: i64, part: &Part) -> Result<(i64, i64, u64)> {
         let k = (chat, part.mid, part.file);
-        if let Some(v) = self.inbox.lock().unwrap().file_ids.get(&k) {
+        if let Some(v) = self.current().inbox.lock().unwrap().file_ids.get(&k) {
             return Ok(*v);
         }
         let response =
@@ -195,7 +284,12 @@ impl Td {
                 "The document has changed. Sync the drive."
             )
         }
-        self.inbox.lock().unwrap().file_ids.insert(k, value);
+        self.current()
+            .inbox
+            .lock()
+            .unwrap()
+            .file_ids
+            .insert(k, value);
         Ok(value)
     }
     pub fn part(&self, id: i64, offset: u64, n: u64) -> Result<Vec<u8>> {
@@ -214,7 +308,8 @@ impl Td {
         Ok(data)
     }
     pub fn uploaded(&self, id: i64) -> u64 {
-        self.inbox
+        self.current()
+            .inbox
             .lock()
             .unwrap()
             .progress
@@ -223,7 +318,12 @@ impl Td {
             .unwrap_or_default()
     }
     pub fn sent(&self, chat: i64, id: i64) -> Option<Value> {
-        self.inbox.lock().unwrap().sends.remove(&(chat, id))
+        self.current()
+            .inbox
+            .lock()
+            .unwrap()
+            .sends
+            .remove(&(chat, id))
     }
 }
 #[cfg(test)]
@@ -246,15 +346,30 @@ impl Td {
             }
         });
         Self {
-            tx,
-            inbox,
-            counter: AtomicU64::new(1),
+            client: RwLock::new(Arc::new(Client {
+                tx,
+                inbox,
+                counter: AtomicU64::new(1),
+            })),
+            library: PathBuf::new(),
+            switching: Mutex::new(()),
         }
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exposes_delivery_not_full_number_or_code() {
+        let info = Td::auth_details(
+            &json!({"@type":"authorizationStateWaitCode","code_info":{"phone_number":"+6281234567890","type":{"@type":"authenticationCodeTypeTelegramMessage","length":5},"next_type":{"@type":"authenticationCodeTypeSms"},"timeout":12}}),
+        );
+        assert_eq!(info["ending"], "7890");
+        assert_eq!(info["delivery"], "authenticationCodeTypeTelegramMessage");
+        assert_eq!(info["next"], "authenticationCodeTypeSms");
+        assert_eq!(info["timeout"], 12);
+        assert!(!info.to_string().contains("62812345"));
+    }
     #[test]
     fn native_client() {
         let td = Td::new(Path::new("bin/libtdjson.dylib")).unwrap();
@@ -272,5 +387,57 @@ mod tests {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod test_dc {
+    use super::*;
+    #[test]
+    #[ignore = "requires the Telegram test network"]
+    fn phone_delivery() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let td = Td::new(Path::new("bin/libtdjson.dylib"))?;
+        // Opt in to using only the configured Telegram application credentials.
+        // The sandbox has its own temporary database and never opens a user session.
+        let Some(dir) = std::env::var_os("TELEDRIVE_TEST_APP_DIR") else {
+            eprintln!("Test DC skipped. Set TELEDRIVE_TEST_APP_DIR to opt in.");
+            return Ok(());
+        };
+        let dir = PathBuf::from(dir);
+        let key: Key = fs::read(dir.join("device.key"))?[..].try_into()?;
+        let creds: Value =
+            serde_json::from_slice(&open(&key, &fs::read(dir.join("credentials"))?)?)?;
+        td.configure_dc(tmp.path(), &creds, &[1; 32], true)?;
+        ensure!(
+            td.refresh_auth()?["state"] == "authorizationStateWaitPhoneNumber",
+            "Phone state expected"
+        );
+        {
+            td.call(json!({"@type":"requestQrCodeAuthentication","other_user_ids":[]}))?;
+            ensure!(
+                td.refresh_auth()?["state"] == "authorizationStateWaitOtherDeviceConfirmation",
+                "QR expected"
+            );
+            td.leave_qr(tmp.path(), &creds, &[1; 32], true)?;
+            ensure!(
+                td.refresh_auth()?["state"] == "authorizationStateWaitPhoneNumber",
+                "Back from QR failed"
+            );
+            eprintln!("Test DC QR to phone passed");
+        }
+        let phone = format!("+999662{:04}", u16::from_le_bytes(random::<2>()) % 10000);
+        td.call(json!({"@type":"setAuthenticationPhoneNumber","phone_number":phone}))?;
+        let wait = td.refresh_auth()?;
+        eprintln!(
+            "Test DC delivery {:?} length {:?}, resend {:?}, timeout {:?}",
+            wait["delivery"], wait["length"], wait["next"], wait["timeout"]
+        );
+        ensure!(
+            wait["state"] == "authorizationStateWaitCode" && wait["delivery"].is_string(),
+            "Missing delivery metadata"
+        );
+        td.call(json!({"@type":"close"}))?;
+        Ok(())
     }
 }

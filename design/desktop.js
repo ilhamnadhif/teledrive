@@ -31,14 +31,31 @@ const guard =
   };
 const field = (name, label, type = "text", placeholder = "") =>
   `<label class="authField">${label}<input required autocomplete="off" autocapitalize="none" spellcheck="false" name="${name}" type="${type}" placeholder="${placeholder}"></label>`;
-function formStep(key, desc, body, label, submit, options = [], titleOverride) {
+function formStep(
+  key,
+  desc,
+  body,
+  label,
+  submit,
+  options = [],
+  titleOverride,
+  back = undefined,
+) {
+  if (back === undefined)
+    back = {
+      api: welcome,
+      code: phoneLogin,
+      password: phoneLogin,
+      email: phoneLogin,
+      qr: leaveQr,
+    }[key];
   clearTimeout(authTimer);
   clearInterval(scanInterval);
   if (!login.open) login.showModal();
   const [step, i, title] = screens[key];
   login.innerHTML = `<div class="scene" data-tauri-drag-region><div class="brand">${$(".brand svg").outerHTML}TeleDrive</div>
  <div class="steps">${flow.map((n, k) => `<div class="${step === k ? "here" : ""}"><b>${k < step ? icon("check") : k + 1}</b>${n}</div>`).join("")}</div></div>
- <div class="onboard"><div class="between" data-tauri-drag-region><small>Telegram · macOS</small><button id="loginUpdate" title="Check for updates">${icon("refresh-cw")}</button></div>
+ <div class="onboard"><div class="between" data-tauri-drag-region>${back ? `<button type="button" id="loginBack">${icon("chevron-left")}Back</button>` : ""}<small>Telegram · macOS</small><button id="loginUpdate" title="Check for updates">${icon("refresh-cw")}</button></div>
  <form class="step step-${key}">${key === "qr" ? "" : `<div class="stamp">${icon(i)}</div>`}<h1>${esc(titleOverride || title)}</h1><p>${esc(desc)}</p>${body}
  <small role="alert" class="nativeError"></small>
  ${label ? `<button class="primary">${label} ${icon("arrow-right")}</button>` : ""}
@@ -47,20 +64,33 @@ function formStep(key, desc, body, label, submit, options = [], titleOverride) {
   draw();
   const form = $("#login form");
   $("#loginUpdate").onclick = guard(checkUpdate);
-  form.onsubmit = guard(async (e) => {
-    e.preventDefault();
-    const b = form.querySelector(".primary");
-    if (!b || b.disabled) return;
-    b.disabled = true;
+  async function run(action) {
+    if (form.hasAttribute("aria-busy")) return;
+    form.setAttribute("aria-busy", "true");
+    const buttons = [...login.querySelectorAll("button:enabled")];
+    buttons.forEach((button) => (button.disabled = true));
+    form.querySelector(".nativeError").textContent = "";
     try {
-      await submit(Object.fromEntries(new FormData(form)));
+      await action();
+    } catch (error) {
+      if (form.isConnected)
+        form.querySelector(".nativeError").textContent = authError(error);
+      else reportError(error);
     } finally {
-      b.disabled = false;
+      form.removeAttribute("aria-busy");
+      buttons.forEach((button) => (button.disabled = false));
     }
-  });
+  }
+  if (back) $("#loginBack").onclick = () => run(back);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    if (submit) run(() => submit(Object.fromEntries(new FormData(form))));
+  };
   form
     .querySelectorAll("[data-choice]")
-    .forEach((b) => (b.onclick = guard(options[Number(b.dataset.choice)][1])));
+    .forEach(
+      (b) => (b.onclick = () => run(options[Number(b.dataset.choice)][1])),
+    );
   form.querySelector("input")?.focus();
 }
 function welcome() {
@@ -98,23 +128,155 @@ function credentials() {
     },
   );
 }
+let draftPhone = "",
+  draftRegion = "ID",
+  requestedNumber = "";
+function authError(e) {
+  const msg = String(e);
+  if (msg.includes("PHONE_NUMBER_INVALID"))
+    return "Check your country and phone number.";
+  if (msg.includes("PHONE_CODE_INVALID"))
+    return "That code didn’t match. Use the latest code for this sign-in.";
+  if (msg.includes("PHONE_CODE_EXPIRED")) {
+    requestedNumber = "";
+    return "This code has expired. Go back to request a new one.";
+  }
+  if (msg.includes("PASSWORD_HASH_INVALID"))
+    return "Incorrect Telegram two-step verification password.";
+  const wait = msg.match(/(?:FLOOD_WAIT_|retry after )(\d+)/i);
+  if (wait)
+    return (
+      "Telegram has limited requests. Try again in " + wait[1] + " seconds."
+    );
+  return msg.replace(/^Error: /, "");
+}
+function methodLogin() {
+  formStep(
+    "phone",
+    "Your Telegram API is connected. Choose how to sign in.",
+    "",
+    "Use phone number",
+    phoneLogin,
+    [["Use QR code", qrLogin]],
+    "Sign in to Telegram",
+    null,
+  );
+}
 async function qrLogin() {
   await invoke("qr");
+  requestedNumber = "";
+  await checkAuth();
+}
+async function leaveQr() {
+  clearTimeout(authTimer);
+  const result = await invoke("leaveQr");
+  if (result.state === "authorizationStateWaitPhoneNumber") return phoneLogin();
   await checkAuth();
 }
 function phoneLogin() {
+  const tools = phoneTools(libphonenumber);
+  const countries = tools.countries();
+  const options = countries
+    .map(
+      ({ iso, flag, name, prefix }) =>
+        `<option value="${iso}">${flag}  ${esc(name)} (${prefix})</option>`,
+    )
+    .join("");
   formStep(
     "phone",
-    "Use your international number including the country code.",
-    field("value", "Phone number", "tel", "+62"),
+    "Choose your country and enter the number you use for Telegram.",
+    `<label class="authField">Country or region<select name="region">${options}</select></label>
+    <label class="authField">Phone number<div class="phoneInput"><span aria-hidden="true"></span>
+    <input name="value" type="tel" required autocomplete="tel-national" maxlength="32"></div></label>
+    <small class="phoneHint" aria-live="polite"></small>`,
     "Continue",
-    sendAuth("phone"),
+    async ({ region, value }) => {
+      const phone = tools.parse(value, region);
+      if (!phone)
+        throw Error("Check the number and country code before continuing.");
+      if (
+        requestedNumber !== phone.number ||
+        (await invoke("auth")).state !== "authorizationStateWaitCode"
+      ) {
+        await invoke("phone", { value: phone.number });
+        requestedNumber = phone.number;
+      }
+      await checkAuth();
+    },
     [["Use QR code", qrLogin]],
+    undefined,
+    methodLogin,
   );
+  const region = $("#login select"),
+    input = $("#login input");
+  region.value = draftRegion;
+  input.value = draftPhone;
+  function preview() {
+    const number = tools.parse(input.value, region.value);
+    if (number?.country && /^(\+|00)/.test(input.value.trim())) {
+      region.value = number.country;
+      input.value = number.nationalNumber;
+    }
+    draftRegion = region.value;
+    draftPhone = input.value;
+    $("#login .phoneInput span").textContent = tools.prefix(region.value);
+    input.placeholder =
+      region.value === "ID" ? "812 3456 7890" : "Phone number";
+    $("#login .phoneHint").textContent = number
+      ? "Telegram number  " + number.formatInternational()
+      : "A local number or a full number starting with + is accepted.";
+  }
+  input.oninput = preview;
+  region.onchange = () => {
+    preview();
+    input.focus();
+  };
+  preview();
+}
+function codeLogin(info) {
+  const [title, desc] = codeInstructions(info);
+  const options = [];
+  if (info.next)
+    options.push([
+      "Resend code",
+      async () => {
+        await invoke("resend");
+        await checkAuth();
+      },
+    ]);
+  options.push(["Use QR code instead", qrLogin]);
+  const note = !info.next
+    ? '<small class="phoneHint">Telegram hasn’t offered another code. Check the number with Back or use QR sign-in.</small>'
+    : "";
+  formStep(
+    "code",
+    desc,
+    field("value", "Login code") + note,
+    "Verify",
+    sendAuth("code"),
+    options,
+    title,
+    phoneLogin,
+  );
+  const input = $("#login input");
+  input.autocomplete = "one-time-code";
+  if (info.length) input.inputMode = "numeric";
+  if (!info.next) return;
+  const button = $("#login [data-choice='0']");
+  const until = Date.now() + info.timeout * 1000;
+  function tick() {
+    if (!button.isConnected) return;
+    const left = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    const label = "Resend via " + deliveryName(info.next);
+    button.textContent = left ? label + " in " + left + "s" : label;
+    button.disabled = left > 0;
+    if (left) authTimer = setTimeout(tick, 1000);
+  }
+  tick();
 }
 function sendAuth(op) {
   return async ({ value }) => {
-    await invoke(op, { value });
+    await invoke(op, { value: op === "password" ? value : value.trim() });
     await checkAuth();
   };
 }
@@ -123,7 +285,10 @@ function pollAuth() {
   authTimer = setTimeout(guard(checkAuth), 950);
 }
 async function checkAuth() {
-  const { state, qr } = await invoke("auth");
+  const previous = $("#login form");
+  const info = await invoke("auth");
+  if (previous && !previous.isConnected) return;
+  const { state, qr } = info;
   switch (state) {
     case "authorizationStateWaitTdlibParameters":
       return welcome();
@@ -137,18 +302,12 @@ async function checkAuth() {
           '<div class="qr"><img alt="Telegram sign-in QR code" width="180" height="180"></div>',
           null,
           null,
-          [["Use phone number", phoneLogin]],
+          [["Use phone number", leaveQr]],
         );
       if (qr) $("#login .qr img").src = "data:image/svg+xml;base64," + qr;
       return pollAuth();
     case "authorizationStateWaitCode":
-      return formStep(
-        "code",
-        "Enter the login code you received from Telegram.",
-        field("value", "Login code", "text"),
-        "Verify",
-        sendAuth("code"),
-      );
+      return codeLogin(info);
     case "authorizationStateWaitPassword":
       return formStep(
         "password",
@@ -174,6 +333,7 @@ async function checkAuth() {
         sendAuth("emailCode"),
       );
     case "authorizationStateReady": {
+      draftPhone = requestedNumber = "";
       const last = Number(localStorage.getItem("channel"));
       if (last && initialPage) {
         initialPage = false;

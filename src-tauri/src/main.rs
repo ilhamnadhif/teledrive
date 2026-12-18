@@ -167,7 +167,25 @@ impl Core {
                 );
                 Ok(Value::Null)
             }
-            "auth" => Ok(self.td.auth()),
+            "auth" => self.td.refresh_auth(),
+            "leaveQr" => {
+                let creds: Value = serde_json::from_slice(&open(
+                    &self.key,
+                    &fs::read(self.root.join("credentials"))?,
+                )?)?;
+                self.td.leave_qr(&self.root, &creds, &self.key, false)?;
+                self.td.refresh_auth()
+            }
+            "resend" => {
+                let a = self.td.refresh_auth()?;
+                ensure!(
+                    a["state"] == "authorizationStateWaitCode"
+                        && a["next"].is_string()
+                        && a["timeout"] == 0,
+                    "Telegram hasn't made another code available yet."
+                );
+                self.td.call(json!({"@type":"resendAuthenticationCode","reason":{"@type":"resendCodeReasonUserRequest"}}))
+            }
             "configure" => {
                 ensure!(
                     (1..=i32::MAX as i64).contains(&num(&p["id"]))
@@ -179,9 +197,18 @@ impl Core {
                 store(&self.root.join("credentials"), &self.key, &p)?;
                 Ok(Value::Null)
             }
-            "phone" => self
-                .td
-                .call(json!({"@type":"setAuthenticationPhoneNumber","phone_number":p["value"]})),
+            "phone" => {
+                let phone = string(&p["value"]);
+                ensure!(
+                    phone.starts_with('+')
+                        && !phone.starts_with("+0")
+                        && (5..=16).contains(&phone.len())
+                        && phone[1..].bytes().all(|c| c.is_ascii_digit()),
+                    "Enter a valid international phone number."
+                );
+                self.td
+                    .call(json!({"@type":"setAuthenticationPhoneNumber","phone_number":phone}))
+            }
             "qr" => self
                 .td
                 .call(json!({"@type":"requestQrCodeAuthentication","other_user_ids":[]})),

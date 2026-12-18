@@ -1033,3 +1033,46 @@ dd {
     grid-template-columns: 85px 1fr;
   }
 }
+#loginBack {
+  color: var(--blue);
+  padding: 6px 8px;
+  font-weight: 550;
+  font-size: 13px;
+  gap: 2px;
+}
+#loginBack svg {
+  width: 17px;
+}
+.desktop .phoneInput {
+  display: flex;
+  align-items: center;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: #f7f9fb;
+  color: var(--text);
+  font-size: 14px;
+}
+.phoneInput span {
+  padding: 0 12px;
+  border-right: 1px solid #d5dce6;
+  flex: none;
+}
+.desktop .phoneInput input {
+  border: none;
+  background: transparent;
+  min-width: 0;
+}
+.phoneHint {
+  display: block;
+  margin-top: 8px;
+  line-height: 1.5;
+  color: #63738a;
+  font-size: 12px;
+}
+.desktop .step .link:disabled {
+  color: #66758b;
+  cursor: default;
+}
+.desktop .step .link {
+  font-size: 13px;
+}
