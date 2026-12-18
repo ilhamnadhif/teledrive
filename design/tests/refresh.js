@@ -53,7 +53,7 @@ async function checkRefresh() {
     order = "Date added";
     go("My Drive");
     go(1);
-    $("#moreFiles").click();
+    await nearEnd($("#files"));
     $("#select").click();
     $("#files").children[3].click();
     $("#files").children[105].click();

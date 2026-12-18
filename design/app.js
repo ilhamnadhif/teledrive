@@ -234,16 +234,30 @@ function actionable(el, open, options) {
     }
   };
 }
-// Keep existing rows, loaded thumbnails and handlers when adding a page.
-function renderPages(container, items, key, buttonId, markup, bind) {
-  const scroll = $("#scroll");
-  const button = document.createElement("button");
-  button.id = buttonId;
-  button.className = "link";
-  $("#" + buttonId)?.remove();
+// Watch the last card of each section inside the drive's own scroll pane.
+// A new render replaces both cards, so queued events for old targets are inert.
+const nextPages = new Map();
+const pageObserver = new IntersectionObserver(
+  (entries) => {
+    for (const { target, isIntersecting } of entries) {
+      const append = nextPages.get(target);
+      if (!isIntersecting || !append || !target.getClientRects().length) continue;
+      pageObserver.unobserve(target);
+      nextPages.delete(target);
+      append();
+    }
+  },
+  { root: $("#scroll"), rootMargin: "0px 0px 640px 0px" },
+);
+function stopPaging() {
+  pageObserver.disconnect();
+  nextPages.clear();
+}
+function renderPages(container, items, key, markup, bind) {
   container.replaceChildren();
   let shown = 0;
   function append() {
+    if (shown) limits[key] += pageSize;
     const rows = items.slice(shown, limits[key]);
     const template = document.createElement("template");
     template.innerHTML = rows.map(markup).join("");
@@ -253,22 +267,15 @@ function renderPages(container, items, key, buttonId, markup, bind) {
     container.append(template.content);
     shown += rows.length;
     if (shown < items.length) {
-      button.textContent =
-        "Show more · " + (items.length - shown) + " remaining";
-      if (!button.isConnected) container.after(button);
-    } else button.remove();
-    return nodes[0];
+      const last = container.lastElementChild;
+      nextPages.set(last, append);
+      pageObserver.observe(last);
+    }
   }
-  button.onclick = (event) => {
-    const top = scroll.scrollTop;
-    limits[key] += pageSize;
-    const first = append();
-    if (event.detail === 0) first?.focus({ preventScroll: true });
-    scroll.scrollTop = top;
-  };
   append();
 }
 function render() {
+  stopPaging();
   const scroll = $("#scroll");
   const top = scroll.scrollTop;
   renderContents();
@@ -305,7 +312,6 @@ function renderContents() {
     $(".foldergrid"),
     root ? matches : [],
     "folders",
-    "moreFolders",
     ({ name, id }) => {
       const n = counts.get(id) || 0;
       return `<div class="folder" tabindex="0" role="button" title="${esc(name)}">${folderIcon(id)}<div><strong>${esc(name)}</strong><small>${n} ${n === 1 ? "file" : "files"}</small></div>${more}</div>`;
@@ -376,7 +382,6 @@ function renderContents() {
     $("#files"),
     visible,
     "files",
-    "moreFiles",
     (f) => `<div class="file" tabindex="0" role="button" title="${esc(f.name)}">
  <div class="thumb">${thumb(f)}${f.length ? `<span class="duration">${icon("play")}${f.length}</span>` : ""}${f.fav ? `<span class="fav">${icon("star")}</span>` : ""}</div>
  <div class="info" style="--ink:${ink[f.type]}">${icon(groups.Categories[types[f.type]])}<div class="label"><span>${esc(f.name)}</span><small class="meta">${bytes(f.size)} &nbsp;·&nbsp; ${date(f.added)}</small></div>${more}</div></div>`,
@@ -492,6 +497,7 @@ $("#list").onclick = () => switchLayout(true);
 $("#fold").onclick = () => $("#folders").classList.toggle("closed");
 let searchTimer;
 query.oninput = () => {
+  stopPaging();
   limits = { files: pageSize, folders: pageSize };
   $("#scroll").scrollTop = 0;
   clearTimeout(searchTimer);

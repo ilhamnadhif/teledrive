@@ -332,8 +332,7 @@ h2 {
 .closed #fold svg {
   transform: rotate(-90deg);
 }
-.closed .foldergrid,
-.closed #moreFolders {
+.closed .foldergrid {
   display: none;
 }
 .foldergrid,
