@@ -28,6 +28,7 @@ test("Video startup, pause, seek and close track the original chat", async () =>
     currentTime: 0, duration: 32, readyState: 2,
     buffered: ranges([0, 0.25]), paused: true,
     after() {},
+    pause() { this.paused = true; this.dispatchEvent(new Event("pause")); },
     async play() {
       starts++;
       this.paused = false;
@@ -44,10 +45,11 @@ test("Video startup, pause, seek and close track the original chat", async () =>
   assert.equal(starts, 1);
   emit("playing");
   emit("seeking");
+  emit("seeked");
   video.paused = true;
   emit("pause");
   emit("progress");
-  assert.equal(starts, 1);
+  assert.equal(starts, 2);
   await video.play();
   global.activeChat = -200;
   close();
@@ -57,12 +59,12 @@ test("Video startup, pause, seek and close track the original chat", async () =>
   assert.deepEqual(calls, [true, false, true, false, true, false].map(
     (enabled) => ["playback", -100, 42, enabled]
   ));
-  assert.equal(starts, 2);
+  assert.equal(starts, 3);
   video.paused = true;
   video.duration = 0.25;
   const dispose = prepareVideo(video, { id: 24 });
   emit("loadeddata");
-  assert.equal(starts, 3);
+  assert.equal(starts, 4);
   dispose();
   await tick();
   delete global.invoke;
@@ -111,6 +113,8 @@ test("A buffered seek clears the indicator without a second playing event", asyn
   const media = Object.assign(new EventTarget(), {
     paused: false, readyState: 4, currentTime: 6, duration: 20,
     buffered: ranges([0, 20]), after(el) { this.indicator = el; },
+    pause() { this.paused = true; this.dispatchEvent(new Event("pause")); },
+    async play() { this.paused = false; this.dispatchEvent(new Event("play")); },
   });
   const close = prepareVideo(media, { id: 21, size: 20480000 });
   try {
@@ -125,4 +129,113 @@ test("A buffered seek clears the indicator without a second playing event", asyn
     delete global.invoke;
     delete global.document;
   }
+});
+
+test("Wake recovery preserves progress during reload and never replays a user pause", async () => {
+  const { videoHistory } = require("../gallery");
+  const values = new Map();
+  global.localStorage = { getItem: k => values.get(k), setItem: (k,v) => values.set(k,v) };
+  global.activeChat = -123;
+  global.invoke = async () => {};
+  global.document = { createElement: () => ({ setAttribute() {}, remove() {} }) };
+  const media = Object.assign(new EventTarget(), {
+    paused: false, readyState: 1, currentTime: 9, duration: 37,
+    buffered: ranges(), after() {}, loads: 0, plays: 0,
+    load() {
+      this.loads++;
+      this.currentTime = 0;
+      this.paused = true;
+      this.dispatchEvent(new Event("pause"));
+      this.dispatchEvent(new Event("timeupdate"));
+    },
+    async play() {
+      this.paused = false;
+      this.plays++;
+      this.dispatchEvent(new Event("play"));
+    },
+  });
+  const key = "-123/5/45/0";
+  const timers = new Map();
+  const timeout = global.setTimeout, clear = global.clearTimeout;
+  global.setTimeout = (fn,ms) => { timers.set(ms,fn); return ms; };
+  global.clearTimeout = ms => timers.delete(ms);
+  const emit = name => media.dispatchEvent(new Event(name));
+  const close = prepareVideo(media,{ id: 5, size: 45, added: 0 });
+  try {
+    localStorage.setItem("video-positions", "[null,5]");
+    emit("loadedmetadata");
+    emit("play");
+    emit("playing");
+    for (let i = 1; i <= 50; i++) {
+      emit("drive-wake");
+      emit("drive-wake");
+      timers.get(3000)();
+      assert.equal(videoHistory(key),9);
+      emit("loadedmetadata");
+      assert.equal(media.currentTime,9);
+      assert.equal(media.plays,i);
+    }
+    emit("drive-wake");
+    media.paused = true;
+    emit("pause");
+    assert.equal(timers.has(3000), false);
+    emit("drive-wake");
+    assert.equal(timers.has(3000),false);
+    assert.equal(media.loads,50);
+  } finally {
+    close();
+    global.setTimeout = timeout;
+    global.clearTimeout = clear;
+    await new Promise(resolve => setImmediate(resolve));
+    delete global.localStorage;
+    delete global.activeChat;
+    delete global.invoke;
+    delete global.document;
+  }
+});
+
+test("Seeking respects pause, space during seek, rapid scrubs and closing the viewer", async () => {
+  const { videoKey } = require("../gallery");
+  global.activeChat = -200;
+  global.document = { createElement: () => ({ setAttribute() {}, remove() {} }) };
+  global.invoke = async () => {};
+  const media = Object.assign(new EventTarget(), {
+    paused: true, currentTime: 5, duration: 60, readyState: 4,
+    after() {}, buffered: ranges([0,60]), plays: 0,
+    pause() { this.paused = true; this.dispatchEvent(new Event("pause")); },
+    async play() { this.plays++; this.paused = false; this.dispatchEvent(new Event("play")); },
+  });
+  const emit = name => media.dispatchEvent(new Event(name));
+  const close = prepareVideo(media, { id: 99 });
+  try {
+    await media.play();
+    media.pause();
+    emit("seeking");
+    emit("seeked");
+    assert.equal(media.paused, true);
+    await media.play();
+    emit("seeking");
+    videoKey({ key: " ", preventDefault() {} },media);
+    emit("seeked");
+    assert.equal(media.paused,true);
+    await media.play();
+    media.seeking = true;
+    for (let i = 0; i < 50; i++) {
+      emit("seeking");
+      emit("seeked");
+    }
+    assert.equal(media.plays,3);
+    media.seeking = false;
+    emit("seeked");
+    assert.equal(media.plays,4);
+    emit("seeking");
+  } finally {
+    close();
+    emit("seeked");
+    await new Promise(resolve => setImmediate(resolve));
+    delete global.activeChat;
+    delete global.document;
+    delete global.invoke;
+  }
+  assert.equal(media.plays,4);
 });

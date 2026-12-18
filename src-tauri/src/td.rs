@@ -88,9 +88,12 @@ fn dispatch(inbox: &mut Inbox, v: Value) {
         "updateFile" => {
             let f = &v["file"];
             if f["remote"]["is_uploading_active"] == true {
-                inbox
-                    .progress
-                    .insert(num(&f["id"]), num(&f["remote"]["uploaded_size"]) as u64);
+                inbox.progress.insert(
+                    num(&f["id"]),
+                    num(&f["remote"]["uploaded_size"]).max(0) as u64,
+                );
+            } else {
+                inbox.progress.remove(&num(&f["id"]));
             }
         }
         _ => {}
@@ -522,6 +525,20 @@ impl Td {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn completed_transfers_release_progress_entries() {
+        let mut inbox = Inbox::default();
+        for id in 1..=10000 {
+            for active in [true, false] {
+                dispatch(
+                    &mut inbox,
+                    json!({"@type":"updateFile","file":{"id":id,"remote":{"is_uploading_active":active,"uploaded_size":128}}}),
+                );
+                assert_eq!(inbox.progress.contains_key(&id), active);
+            }
+        }
+        assert!(inbox.progress.is_empty());
+    }
     #[test]
     fn profile_uses_small_photo_even_with_unknown_size() {
         let tmp = tempfile::tempdir().unwrap();

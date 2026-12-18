@@ -42,7 +42,12 @@ function bufferPlan(size, duration, rate) {
 function videoHistory(key, position) {
   try {
     const store = "video-positions";
-    const entries = JSON.parse(localStorage.getItem(store) || "[]");
+    let entries = [];
+    try {
+      const parsed = JSON.parse(localStorage.getItem(store) || "[]");
+      if (Array.isArray(parsed)) entries = parsed.filter(row =>
+        Array.isArray(row) && typeof row[0] === "string" && Number.isFinite(row[1]));
+    } catch { /* Recreate damaged playback history on the next save. */ }
     if (position === undefined) return entries.find(([id]) => id === key)?.[1] || 0;
     const rows = entries.filter(([id]) => id !== key);
     if (position > 0) rows.unshift([key, position]);
@@ -50,6 +55,7 @@ function videoHistory(key, position) {
   } catch { return 0; }
 }
 
+const resumeAfterSeek = new WeakSet();
 function videoKey(e, media) {
   if (!media || e.metaKey || e.ctrlKey || e.altKey) return false;
   const key = e.key.toLowerCase();
@@ -63,8 +69,10 @@ function videoKey(e, media) {
   } else if (key === "m") media.muted = !media.muted;
   else if (key === "f") toggleGalleryFullscreen();
   else if (key === " ") {
-    if (media.paused) media.play().catch(() => {});
-    else media.pause();
+    if (!resumeAfterSeek.delete(media)) {
+      if (media.paused) media.play().catch(() => {});
+      else media.pause();
+    }
   } else return false;
   e.preventDefault();
   return true;
@@ -79,6 +87,7 @@ function prepareVideo(media, file, offline = false) {
   const key = [chat, file.id, file.size, file.added].join("/");
   let active, starting = true, deadline, indicator, lastSaved = 0, triedResume = false;
   let previous = 0, measured = Date.now(), speed = 0, polling = false, recovery;
+  let recovering = false, resumeAt = 0;
   const status = document.createElement("span");
   status.className = "videoBuffer";
   status.setAttribute("role", "status");
@@ -96,7 +105,7 @@ function prepareVideo(media, file, offline = false) {
       .catch(() => {});
   }
   function waiting() {
-    if (indicator || (!starting && media.paused)) return;
+    if (indicator || (!starting && media.paused && !resumeAfterSeek.has(media))) return;
     indicator = setTimeout(() => (status.hidden = false), 300);
   }
   function ready() {
@@ -127,7 +136,7 @@ function prepareVideo(media, file, offline = false) {
     else deadline ??= setTimeout(start, 4000);
   }
   function remember() {
-    if (!triedResume || !Number.isFinite(media.duration) || media.seeking) return;
+    if (recovering || !triedResume || !Number.isFinite(media.duration) || media.seeking) return;
     const time = media.currentTime;
     videoHistory(key, time >= 3 && time < media.duration - 3 ? time : 0);
     lastSaved = Date.now();
@@ -160,7 +169,17 @@ function prepareVideo(media, file, offline = false) {
   }
   const meter = setInterval(measure, 1000);
   on("loadedmetadata", () => {
-    if (!triedResume) {
+    if (recovering) {
+      recovering = false;
+      triedResume = true;
+      if (resumeAt > 0 && resumeAt < media.duration) media.currentTime = resumeAt;
+      media.play().catch(() => {
+        if (media.paused) {
+          ready();
+          buffer(false);
+        }
+      });
+    } else if (!triedResume) {
       triedResume = true;
       const position = videoHistory(key);
       if (position >= 3 && position < media.duration - 3) media.currentTime = position;
@@ -174,17 +193,33 @@ function prepareVideo(media, file, offline = false) {
   });
   on("progress", checkBuffer);
   on("play", () => {
+    resumeAfterSeek.delete(media);
     cancelStart();
     buffer(true);
   });
   on("playing", ready);
   on("waiting", waiting);
   on("seeking", () => {
+    // Stop the playback clock while WebKit decodes from the prior keyframe.
+    // Leave a user-paused video alone. A second seek replaces the first.
+    if (!starting && !media.paused && !media.ended) {
+      resumeAfterSeek.add(media);
+      media.pause();
+    }
     buffer(false);
-    if (!media.paused || starting) buffer(true);
+    if (starting) buffer(true);
     waiting();
   });
   on("seeked", () => {
+    if (media.seeking) return;
+    if (resumeAfterSeek.delete(media) && !media.ended) {
+      media.play().catch(() => {
+        if (media.paused) {
+          ready();
+          buffer(false);
+        }
+      });
+    }
     if (media.readyState >= 3 || (media.paused && !starting)) ready();
     checkBuffer();
   });
@@ -198,7 +233,7 @@ function prepareVideo(media, file, offline = false) {
     toggleGalleryFullscreen();
   });
   on("drive-wake", () => {
-    if (offline || media.ended || (media.paused && !starting)) return;
+    if (offline || recovering || media.ended || (media.paused && !starting)) return;
     const at = media.currentTime;
     buffer(false);
     buffer(true);
@@ -206,15 +241,18 @@ function prepareVideo(media, file, offline = false) {
     recovery = setTimeout(() => {
       if (media.currentTime !== at || media.readyState >= 3 || (media.paused && !starting)) return;
       cancelStart();
-      const resume = () => {
-        if (at > 0 && at < media.duration) media.currentTime = at;
-        media.play().catch(ready);
-      };
-      media.addEventListener("loadedmetadata", resume, { once: true, signal: controller.signal });
+      // load() resets the clock and emits pause/timeupdate before metadata.
+      // Keep the saved position intact if the reload fails or the viewer closes.
+      remember();
+      recovering = true;
+      resumeAt = at;
       media.load();
     }, 3000);
   });
   function pause() {
+    if (!media.ended && (resumeAfterSeek.has(media) || !media.paused)) return;
+    resumeAfterSeek.delete(media);
+    clearTimeout(recovery);
     cancelStart();
     ready();
     remember();
@@ -226,6 +264,7 @@ function prepareVideo(media, file, offline = false) {
   buffer(true);
   return () => {
     controller.abort();
+    resumeAfterSeek.delete(media);
     clearTimeout(recovery);
     clearInterval(meter);
     cancelStart();

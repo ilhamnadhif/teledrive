@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/teledrive/main/install.
 
 ### Manual install
 
-1. [Download TeleDrive v0.2.0 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.2.0/TeleDrive-0.2.0-macOS-arm64.dmg).
+1. [Download TeleDrive v0.2.1 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.2.1/TeleDrive-0.2.1-macOS-arm64.dmg).
 2. Open the `.dmg` and drag **TeleDrive** into **Applications**.
 3. Eject the disk image and open **TeleDrive** from **Applications**.
 

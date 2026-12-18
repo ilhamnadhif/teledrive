@@ -370,7 +370,8 @@ async function checkAuth() {
     case "authorizationStateReady": {
       void refreshProfile();
       draftPhone = requestedNumber = "";
-      const last = Number(localStorage.getItem("channel"));
+      let last = 0;
+      try { last = Number(localStorage.getItem("channel")); } catch {}
       if (last && initialPage) {
         initialPage = false;
         try {
@@ -481,6 +482,14 @@ function reviewDrive(d) {
 let driveFiles = new Map(),
   driveGeneration = 0,
   editRevision = 0;
+function savedFolders(chat) {
+  try {
+    const value = JSON.parse(localStorage.getItem("folders" + chat) || "[]");
+    return Array.isArray(value) ? value.filter(name => typeof name === "string" && name.trim()) : [];
+  } catch {
+    return [];
+  }
+}
 function loadDrive(d) {
   const sameDrive = activeChat === d.chat;
   if (!sameDrive) {
@@ -500,7 +509,7 @@ function loadDrive(d) {
   activeChat = d.chat;
   const names = new Set([
     ...d.folders,
-    ...JSON.parse(localStorage.getItem("folders" + d.chat) || "[]"),
+    ...savedFolders(d.chat),
   ]);
   for (const f of d.files) if (f.path) names.add(f.path);
   const ids = new Map(Array.from(names, (name, i) => [name, i]));
@@ -542,8 +551,10 @@ function loadDrive(d) {
         : driveTitle || "My Drive";
 }
 async function openDrive() {
-  localStorage.setItem("channel", activeChat);
-  localStorage.setItem("driveTitle", driveTitle);
+  try {
+    localStorage.setItem("channel", activeChat);
+    localStorage.setItem("driveTitle", driveTitle);
+  } catch { /* Browsing still works without a saved startup drive. */ }
   historyStack = [{ page: "My Drive" }];
   pos = 0;
   go("My Drive", false);
@@ -872,7 +883,7 @@ function desktopAction(act, arg) {
       () => {
         thumbnails.clear();
         offlineIds.clear();
-        localStorage.removeItem("video-positions");
+        try { localStorage.removeItem("video-positions"); } catch {}
         invoke("clear").then(readStats).then(render).catch(reportError);
       },
     );
@@ -1041,15 +1052,14 @@ if (native) {
   $("#create").onclick = () =>
     nameBox("New folder", "", (name) => {
       if (folders.includes(name) || name.includes("/")) return false;
-      folders.push(name);
       const key = "folders" + activeChat;
-      localStorage.setItem(
-        key,
-        JSON.stringify([
-          ...JSON.parse(localStorage.getItem(key) || "[]"),
-          name,
-        ]),
-      );
+      try {
+        localStorage.setItem(key, JSON.stringify([...savedFolders(activeChat), name]));
+      } catch {
+        toast("Unable to save this folder on your Mac.");
+        return false;
+      }
+      folders.push(name);
       go(folders.length - 1);
       toast("Folder path syncs with its first file");
     });

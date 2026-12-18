@@ -1,6 +1,6 @@
 const native = !!window.__TAURI__;
 const pageSize = 100;
-let offlineIds = new Set();
+let offlineIds = new Set(), filterRequest = 0;
 function offlinePreview() {
   return native && filter === "Available offline";
 }
@@ -147,6 +147,7 @@ function rememberView() {
   };
 }
 function go(next, push = true) {
+  filterRequest++;
   if (push) {
     rememberView();
     historyStack.splice(++pos);
@@ -268,7 +269,7 @@ const pageObserver = new IntersectionObserver(
 let virtualFiles;
 function windowFiles(container, items, markup, bind) {
   const scroll = $("#scroll");
-  let first = -1, last = -1, frame, columns, pitch, gap;
+  let first = -1, last = -1, frame, columns, pitch, anchor, gap;
   function measure() {
     const style = getComputedStyle(container);
     columns = list ? 1 : style.gridTemplateColumns.split(" ").length;
@@ -298,7 +299,18 @@ function windowFiles(container, items, markup, bind) {
     }
     // Removing the previous rows can temporarily shorten the grid. Restore
     // the requested position after inserting their replacements.
-    scroll.scrollTop = requested + (index == null ? 0 : origin + y);
+    const target = requested + (index == null ? 0 : origin + y);
+    if (scroll.scrollTop !== target) scroll.scrollTop = target;
+    const at = y + scroll.scrollTop - target;
+    // The leading edge can fall in the space between rows. Anchor the
+    // next visible file, not the row that has just left the viewport.
+    const row = Math.floor((at + gap) / pitch);
+    const old = anchor?.index;
+    const preserve = old != null && Math.floor(old / columns) === row;
+    anchor = at >= 0 ? {
+      index: index ?? (preserve ? old : Math.min(items.length - 1, row * columns)),
+      offset: row * pitch - at,
+    } : null;
   }
   function schedule() {
     if (!frame) frame = requestAnimationFrame(() => { frame = 0; update(); });
@@ -307,7 +319,13 @@ function windowFiles(container, items, markup, bind) {
     measure();
     update(index, offset);
   }
-  const resize = new ResizeObserver(() => layout());
+  const resize = new ResizeObserver(() => {
+    const oldColumns = columns, oldPitch = pitch;
+    measure();
+    if (anchor && (columns !== oldColumns || pitch !== oldPitch)) {
+      update(anchor.index, Math.min(Math.max(0, gap - 1), Math.max(anchor.offset, gap - pitch + 2)));
+    } else update();
+  });
   resize.observe(scroll);
   scroll.addEventListener("scroll", schedule, { passive: true });
   virtualFiles = {
@@ -597,11 +615,12 @@ $("#filter").onclick = (e) =>
       filter === n ? "check" : "minus",
       n,
       async () => {
+        const request = ++filterRequest;
         if (n === "Available offline") {
           const chat = activeChat;
           try {
             const ids = await invoke("cachedFiles");
-            if (chat !== activeChat) return;
+            if (chat !== activeChat || request !== filterRequest) return;
             offlineIds = new Set(ids);
           } catch (e) { return reportError(e); }
         }

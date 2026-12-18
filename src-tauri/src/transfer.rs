@@ -24,10 +24,14 @@ fn hex(ctx: Sha) -> String {
         .collect()
 }
 fn hash(path: &Path) -> Result<String> {
+    hash_while(path, || Ok(()))
+}
+fn hash_while(path: &Path, mut checkpoint: impl FnMut() -> Result<()>) -> Result<String> {
     let mut f = fs::File::open(path)?;
     let mut buf = vec![0; CHUNK as usize];
     let mut h = Sha::new(&SHA256);
     loop {
+        checkpoint()?;
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
@@ -311,11 +315,24 @@ impl Core {
             ensure!(hex(digest) == expected, "SHA-256 check failed")
         }
         temp.as_file().sync_all()?;
+        self.report(j.id, offset, true)?;
         temp.persist_noclobber(&j.local)?;
         Ok(())
     }
     fn upload(&self, j: &mut Job) -> Result<()> {
-        let hash = hash(&j.local)?;
+        let hash = hash_while(&j.local, || self.report(j.id, j.done, true))?;
+        // Reserve the digest before checking the persisted drive. No queue or
+        // digest lock is held while hashing, waiting for TDLib or saving files.
+        let key = (j.chat, hash.clone());
+        ensure!(
+            self.uploading.lock().unwrap().insert(key.clone()),
+            "Upload already in progress (matching SHA-256)"
+        );
+        let result = self.upload_reserved(j, hash);
+        self.uploading.lock().unwrap().remove(&key);
+        result
+    }
+    fn upload_reserved(&self, j: &mut Job, hash: String) -> Result<()> {
         let d = self.drive.read().unwrap();
         ensure!(
             j.chat == d.chat && d.locked == 0 && d.encrypted == j.entry.scope,
@@ -407,7 +424,8 @@ impl Core {
                         );
                         break result["message"].clone();
                     }
-                    self.report(j.id, offset + self.td.uploaded(file), false)?;
+                    let uploaded = self.td.uploaded(file).min(size);
+                    self.report(j.id, offset + uploaded, false)?;
                     std::thread::sleep(Duration::from_millis(250));
                     elapsed += 1;
                     ensure!(

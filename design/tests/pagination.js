@@ -204,3 +204,78 @@ async function checkFullScroll() {
     switchLayout(false);
   }
 }
+
+async function checkLargeLibrary() {
+  const scroll = $("#scroll"), grid = $("#files");
+  const settle = async () => {
+    for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+  };
+  const firstVisible = () => [...grid.children].find(el =>
+    el.getBoundingClientRect().bottom > scroll.getBoundingClientRect().top);
+  const check = (condition, label) => { if (!condition) throw Error(label); };
+  const data = Array.from({ length: 100000 }, (_, i) => ({
+    ...fixtureFiles[0], id: i + 1, path: "", name: "Large " + i + ".jpg",
+    added: 1800000000000 - i * 1000,
+  }));
+  const width = scroll.style.width;
+  // A separate chat prevents in-place updates to the shared photo fixture.
+  const chat = -810;
+  const key = "folders" + chat;
+  const original = localStorage.getItem(key);
+  const core = window.__TAURI__.core;
+  const invokeFixture = core.invoke;
+  const result = [];
+  try {
+    login.close();
+    localStorage.setItem(key, "{broken");
+    loadDrive({ ...desktopFixture, chat, files: data });
+    go("My Drive");
+    switchLayout(false);
+    check(visible.length === data.length, "Load with damaged folder preferences");
+    for (let i = 0; i < 3; i++) await nearEnd(grid);
+    for (const layout of [false, true]) {
+      switchLayout(layout);
+      scroll.scrollTop = scroll.scrollHeight * 0.6;
+      await settle();
+      const item = firstVisible().fileItem;
+      for (const size of ["64%", "84%", "70%", width]) {
+        scroll.style.width = size;
+        await settle();
+        const top = scroll.getBoundingClientRect().top;
+        const rect = fileCards.get(item)?.el.getBoundingClientRect();
+        check(rect && rect.bottom > top && rect.top < top + 25 &&
+          Math.abs(firstVisible().getBoundingClientRect().top - rect.top) < 1,
+          "Resize lost " + item.name + " at " + size + " in " + (layout ? "list" : "grid"));
+      }
+      for (const position of [0, 0.33, 0.97, 0.12, 1]) {
+        scroll.scrollTop = scroll.scrollHeight * position;
+        await settle();
+        check(grid.childElementCount < 300, "DOM grew without bound");
+        check(firstVisible(), "Blank viewport");
+      }
+      check(grid.lastElementChild.fileItem === visible.at(-1), "Last file inaccessible");
+      result.push([layout ? "list" : "grid", item.name, grid.lastElementChild.title]);
+    }
+    let finish;
+    core.invoke = (cmd, args) => args.op === "cachedFiles" ?
+      new Promise(resolve => { finish = resolve; }) : invokeFixture(cmd, args);
+    const pick = label => {
+      $("#filter").click();
+      [...menu.querySelectorAll("button")].find(el => el.textContent === label).click();
+    };
+    pick("Available offline");
+    pick("Images");
+    finish([1]);
+    await settle();
+    check(filter === "Images" && visible.length === data.length, "Late response changed the filter");
+    return result;
+  } finally {
+    core.invoke = invokeFixture;
+    if (original == null) localStorage.removeItem(key);
+    else localStorage.setItem(key, original);
+    scroll.style.width = width;
+    loadDrive(desktopFixture);
+    go("My Drive");
+    switchLayout(false);
+  }
+}

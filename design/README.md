@@ -40,3 +40,7 @@ Di halaman `qa.html`, jalankan `await checkRefresh()` untuk menguji galeri, pili
 ## Uji thumbnail
 
 Jalankan `await checkThumbnails()` di halaman QA untuk memeriksa prioritas, penghentian permintaan lama, cache memori, dan penggunaan ulang kartu saat isi drive diperbarui. Dari folder `src-tauri`, jalankan `cargo test --locked measure_thumbnail -- --ignored --nocapture` untuk membandingkan konversi lokal pada contoh HEIC yang sama. Pengukuran ini tidak mencakup jaringan Telegram.
+
+## Uji pustaka besar
+
+Jalankan `await checkLargeLibrary()` di `qa.html` untuk memeriksa 100.000 file contoh dalam tampilan grid dan daftar. Pengujian mengubah lebar tampilan, memeriksa posisi file pertama yang terlihat, lalu melompat ke beberapa posisi hingga file terakhir. Pengujian juga memeriksa pemulihan data folder lokal dan respons filter offline yang terlambat.

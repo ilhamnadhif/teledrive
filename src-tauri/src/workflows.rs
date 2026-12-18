@@ -59,6 +59,7 @@ fn fixture(root: &Path) -> Arc<Core> {
         player: Default::default(),
         scanned: Default::default(),
         queue: Default::default(),
+        uploading: Default::default(),
         profiles: Default::default(),
         settings: Mutex::new(json!({"parallel":2})),
         dropped: Default::default(),
@@ -555,6 +556,11 @@ fn native_video_playback() {
         let metrics: Value = serde_json::from_str(metrics.unwrap()).unwrap();
         eprintln!("MOV {metrics}");
         assert_eq!(metrics["sought"], seek);
+        // WebKit can report zero totalVideoFrames even when frame callbacks fired.
+        assert!(
+            num(&metrics["presented"]) > 0 || num(&metrics["frames"]) > 0,
+            "No video frames were observed"
+        );
         assert_eq!(metrics["stalls"], 0);
     }
 }
@@ -679,4 +685,210 @@ fn closing_video_releases_the_waiter_while_the_network_is_slow() {
     assert!(start.elapsed() < Duration::from_secs(1));
     assert!(err.to_string().contains("superseded"));
     resume.send(()).unwrap();
+}
+
+#[test]
+fn simultaneous_matching_uploads_send_one_document() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let mut core = fixture(dir.path());
+    core.drive.write().unwrap().chat = -100;
+    let sends = Arc::new(AtomicU64::new(0));
+    let counter = sends.clone();
+    let (begun, wait_for_send) = std::sync::mpsc::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut core).unwrap().td = td::Td::fixture(move |r| {
+        assert_eq!(r["@type"], "sendMessage");
+        let offset = counter.fetch_add(1, Ordering::Relaxed);
+        if offset == 0 {
+            begun.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(4)).unwrap();
+        }
+        json!({"id":2000+offset,"content":{"document":{"document":{"id":2000+offset}}}})
+    });
+    for name in ["first.mov", "second.mov"] {
+        let path = source.path().join(name);
+        fs::write(&path, b"identical upload").unwrap();
+        core.dropped.lock().unwrap().push(path);
+    }
+    core.api("drop", json!({"chat":-100})).unwrap();
+    core.tick();
+    wait_for_send.recv_timeout(Duration::from_secs(2)).unwrap();
+    for _ in 0..100 {
+        if core
+            .queue
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|j| j.state == "Failed")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    release.send(()).unwrap();
+    for _ in 0..300 {
+        if !core.busy() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+    let q = core.queue.lock().unwrap();
+    assert_eq!(q.iter().filter(|j| j.state == "Completed").count(), 1);
+    assert_eq!(
+        q.iter()
+            .filter(|j| j.error.contains("matching SHA-256"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn seek_beyond_four_gib_across_document_boundaries() {
+    use std::os::unix::fs::FileExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = fixture(dir.path());
+    let mut parts = vec![];
+    for index in 0..10_u64 {
+        let id = 100 + index as i64;
+        let f = fs::File::create(dir.path().join(id.to_string())).unwrap();
+        f.set_len(PART).unwrap();
+        f.write_all_at(&[index as u8; 16], 0).unwrap();
+        f.write_all_at(&[index as u8; 16], PART - 16).unwrap();
+        parts.push(Part {
+            file: id,
+            mid: id,
+            index,
+            size: PART,
+            offset: index * PART,
+            ..Default::default()
+        });
+    }
+    let root = dir.path().to_owned();
+    Arc::get_mut(&mut core).unwrap().td = td::Td::fixture(move |r| match string(&r["@type"]) {
+        "getMessage" => json!({"content":{"document":{"document":{"id":r["message_id"]}}}}),
+        "downloadFile" => {
+            json!({"local":{"is_downloading_completed":true,"path":root.join(r["file_id"].to_string())}})
+        }
+        _ => panic!("Unexpected request"),
+    });
+    let mut e = Entry {
+        meta: json!({"s":10*PART,"n":"5 GiB.MOV","pc":10}),
+        parts,
+        ..Default::default()
+    };
+    assert!(e.check());
+    {
+        let mut d = core.drive.write().unwrap();
+        d.chat = -100;
+        d.files.insert(100, e);
+    }
+    core.playback(-100, 100, true, false).unwrap();
+    let get = |range: &str| {
+        core.media(
+            Request::builder()
+                .uri("media://localhost/-100/100/preview")
+                .header("Range", range)
+                .body(vec![])
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    for i in [8, 9, 1, 6, 7, 5, 2, 4, 3, 8] {
+        let pos = PART * i;
+        let response = get(&format!("bytes={}-{}", pos - 16, pos + 15));
+        assert_eq!(response.status(), 206);
+        assert_eq!(&response.body()[..16], &[i as u8 - 1; 16]);
+        assert_eq!(&response.body()[16..], &[i as u8; 16]);
+    }
+    assert_eq!(get("bytes=-16").body(), &[9; 16]);
+    assert_eq!(get(&format!("bytes={}-", 10 * PART)).status(), 416);
+    assert_eq!(get("bytes=9-4").status(), 416);
+    core.playback(-100, 100, false, true).unwrap();
+}
+
+#[test]
+fn streaming_with_parallel_transfers_preserves_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let mut core = fixture(root.path());
+    let block = vec![179; CHUNK as usize];
+    let original = root.path().join("original");
+    fs::write(&original, &block).unwrap();
+    let upload = source.path().join("upload.bin");
+    fs::write(&upload, b"sent during playback").unwrap();
+    let download = source.path().join("download.bin");
+    let (started, waiting) = std::sync::mpsc::channel();
+    let (resume, hold) = std::sync::mpsc::channel();
+    let mut first = true;
+    Arc::get_mut(&mut core).unwrap().td = td::Td::fixture(move |req| {
+        if first {
+            first = false;
+            started.send(()).unwrap();
+            hold.recv_timeout(Duration::from_secs(4)).unwrap();
+        }
+        match string(&req["@type"]) {
+            "getMessage" => json!({"content":{"document":{"document":{"id":17}}}}),
+            "downloadFile" => json!({"local":{"is_downloading_completed":true,"path":original}}),
+            "sendMessage" => json!({"id":8000,"content":{"document":{"document":{"id":8000}}}}),
+            _ => panic!("Unexpected request"),
+        }
+    });
+    sample_image(&core, CHUNK, false);
+    core.drive.write().unwrap().files.get_mut(&42).unwrap().meta["n"] = json!("stream.mov");
+    core.dropped.lock().unwrap().push(upload);
+    core.api("drop", json!({"chat":-100})).unwrap();
+    core.queue.lock().unwrap().push(Job {
+        chat: -100,
+        id: 2,
+        state: "Pending".into(),
+        kind: "Download".into(),
+        local: download.clone(),
+        size: CHUNK,
+        entry: core.entry(-100, 42).unwrap(),
+        ..Default::default()
+    });
+    core.tick();
+    waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(core
+        .queue
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|j| j.state == "Running"));
+    core.playback(-100, 42, true, false).unwrap();
+    let reader = core.clone();
+    let preview = std::thread::spawn(move || {
+        for n in 0..2000 {
+            let at = (n * 250003) % (CHUNK - 2048);
+            let response = reader
+                .media(
+                    Request::builder()
+                        .uri("media://localhost/-100/42/preview")
+                        .header("Range", format!("bytes={at}-{}", at + 2047))
+                        .body(vec![])
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(response.body(), &[179; 2048]);
+        }
+    });
+    resume.send(()).unwrap();
+    preview.join().unwrap();
+    for _ in 0..300 {
+        if !core.busy() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(fs::read(download).unwrap(), block);
+    assert!(core
+        .queue
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|j| j.state == "Completed"));
+    assert!(core.uploading.lock().unwrap().is_empty());
+    core.playback(-100, 42, false, true).unwrap();
 }
