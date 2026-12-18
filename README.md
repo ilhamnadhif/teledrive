@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/teledrive/main/install.
 
 ### Manual install
 
-1. [Download TeleDrive v0.1.9 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.9/TeleDrive-0.1.9-macOS-arm64.dmg).
+1. [Download TeleDrive v0.2.0 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.2.0/TeleDrive-0.2.0-macOS-arm64.dmg).
 2. Open the `.dmg` and drag **TeleDrive** into **Applications**.
 3. Eject the disk image and open **TeleDrive** from **Applications**.
 
@@ -32,19 +32,35 @@ The first scan is read-only. Check your files and folders before enabling change
 
 ## Browse files
 
-Scroll through files and folders in grid or list view. TeleDrive adds the next 100 items as you approach the end of each section. Collapse **Folders** to jump straight to your files.
+Scroll through files and folders in grid or list view. TeleDrive loads rows automatically. For large file lists it keeps only nearby rows on screen. Collapse **Folders** to jump straight to your files.
 
 Visible thumbnails load first. TeleDrive reuses recent thumbnails in memory and stores an encrypted preview cache on this Mac. When Telegram has no thumbnail, generating one may require downloading the full photo. This can take longer on the first visit.
 
 The sidebar shows your Telegram name and profile photo, or your initials if the photo is unavailable. Choose **Profile → Sync now** to refresh it.
 
+## Offline previews and disk use
+
+Choose **Filter → Available offline** to show files with a complete cached original or image preview. These previews use only cached data. The filter does not disconnect Telegram or pause transfers. Cache expiry and cleanup can remove these files. Use **Download** for a permanent copy.
+
+**Storage** shows the preview database and temporary Telegram files separately. **Clear cache** also clears saved playback positions.
+
 ## Video playback
 
-TeleDrive streams the original video and reads up to 24 MiB ahead of the player’s requests. Playback may take a few seconds to start. Pausing or closing the preview stops new read-ahead requests. Video with a high bitrate still needs a fast connection. If playback keeps stopping, use **Download** to play a local copy.
+TeleDrive streams the original video. It adjusts read-ahead between 4 and 64 MiB using video bitrate and recent read speed, and keeps up to 8 MiB of recently read video blocks in memory. The footer shows the approximate TDLib read rate and the playable buffer in seconds. TDLib can also read from its local files, so this rate can differ from network throughput.
+
+Playback may take a few seconds to start. Pausing or closing the preview stops new read-ahead requests. High-bitrate video still needs a fast connection. TeleDrive remembers up to 150 playback positions on this Mac. Clips restart from the beginning if you left within three seconds of either end.
+
+| Control | Action |
+| --- | --- |
+| Space | Play or pause |
+| ← / → | Seek 5 seconds, or 30 with Shift |
+| ↑ / ↓ | Adjust volume |
+| M | Mute or unmute |
+| F or double-click | Toggle full screen |
 
 ## Photo gallery
 
-Click a photo to browse nearby images. Use the thumbnail strip or the left and right arrow keys. Zoom with **+** and **−**, the scroll wheel, or a trackpad pinch. Drag the image to pan. Press **0** to fit, **1** for actual size, **R** to rotate the preview, and **F** for full screen. Press **Esc** to leave full screen or close the viewer.
+Click a photo to browse nearby images. After a short pause, TeleDrive preloads up to two adjacent photos of 8 MiB or less each. Use the thumbnail strip or the left and right arrow keys. Zoom with **+** and **−**, the scroll wheel, or a trackpad pinch. Drag the image to pan. Press **0** to fit, **1** for actual size, **R** to rotate the preview, and **F** for full screen. Press **Esc** to leave full screen or close the viewer.
 
 Double-click the title bar or click the diagonal arrows in the toolbar to maximize or restore the window.
 

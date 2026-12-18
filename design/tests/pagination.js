@@ -143,30 +143,64 @@ async function checkPagination() {
   return checks;
 }
 
-// Optional longer run. Scroll through the entire sample library and verify
-// that the existing cards are mounted until the last batch is displayed.
+// Walk every row of a large library. The DOM should stay bounded even
+// when the scroll thumb jumps directly between distant positions.
 async function checkFullScroll() {
   login.close();
   loadDrive(desktopFixture);
   go("My Drive");
   switchLayout(false);
-  const grid = $("#files");
-  const first = grid.firstElementChild;
+  const grid = $("#files"), scroll = $("#scroll");
+  const frame = () => new Promise(requestAnimationFrame);
+  const mounted = () => Array.from(grid.children);
+  let max = 0;
   try {
-    for (let count = 200; count <= 10000; count += 100) {
-      const top = await nearEnd(grid);
-      if (
-        grid.childElementCount !== count ||
-        $("#scroll").scrollTop !== top ||
-        !first.isConnected
-      )
-        throw Error("Unexpected count or scroll position at " + count);
+    for (let i = 0; i < 3; i++) {
+      const before = await nearEnd(grid);
+      await frame();
+      if (Math.abs(scroll.scrollTop - before) > 1) throw Error("Jump on page " + i);
     }
-    const unique = new Set([...grid.children].map((card) => card.title));
-    if (unique.size !== 10000 || nextPages.size)
-      throw Error("Duplicate cards or active observer after the last file");
-    return unique.size;
+    const seen = new Set();
+    const height = scroll.scrollHeight;
+    for (let y = 0; y < height + 1; y += 1700) {
+      scroll.scrollTop = y;
+      const before = scroll.scrollTop;
+      virtualFiles.update();
+      const cards = mounted();
+      max = Math.max(max, cards.length);
+      if (scroll.scrollTop !== before || cards.length > 280)
+        throw Error("Window jumped or grew at " + before);
+      for (const card of cards) seen.add(card.fileItem);
+      if (seen.size % 40 === 0) await frame();
+    }
+    scroll.scrollTop = height;
+    await frame();
+    await frame();
+    mounted().forEach(card => seen.add(card.fileItem));
+    if (seen.size !== visible.length || grid.lastElementChild.fileItem !== visible.at(-1))
+      throw Error("Window missed items " + seen.size);
+    scroll.scrollTop = Math.floor(height / 2);
+    await frame();
+    await frame();
+    const item = mounted().find(card => card.getBoundingClientRect().bottom >
+      scroll.getBoundingClientRect().top).fileItem;
+    switchLayout(true);
+    await frame();
+    if (!fileCards.has(item)) throw Error("Lost position switching to list");
+    const before = scroll.scrollTop;
+    go("Transfers");
+    followHistory(-1);
+    await frame();
+    if (!fileCards.has(item) || Math.abs(scroll.scrollTop - before) > 1)
+      throw Error("Lost history position");
+    $("#select").click();
+    fileCards.get(item).el.click();
+    if (!selected.has(item)) throw Error("Wrong selection");
+    selectAll();
+    if (selected.size !== visible.length) throw Error("Selection truncated");
+    return { visited: seen.size, max };
   } finally {
     go("My Drive");
+    switchLayout(false);
   }
 }

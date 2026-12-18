@@ -159,7 +159,15 @@ impl Td {
         let _gate = self.switching.lock().unwrap();
         self.current().shutdown();
     }
-    pub fn call(&self, mut v: Value) -> Result<Value> {
+    pub fn call(&self, v: Value) -> Result<Value> {
+        self.request(v, None, Duration::from_secs(90))
+    }
+    fn request(
+        &self,
+        mut v: Value,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        timeout: Duration,
+    ) -> Result<Value> {
         let client = self.current();
         let id = client.counter.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
@@ -173,13 +181,31 @@ impl Td {
                 bail!("Telegram client stopped");
             }
         }
-        let r = rx.recv_timeout(Duration::from_secs(90)).map_err(|err| {
-            client.inbox.lock().unwrap().pending.remove(&id);
-            match err {
-                mpsc::RecvTimeoutError::Timeout => anyhow!("Telegram request timed out"),
-                mpsc::RecvTimeoutError::Disconnected => anyhow!("Telegram is closing"),
+        let until = std::time::Instant::now() + timeout;
+        let r = loop {
+            let remaining = until.saturating_duration_since(std::time::Instant::now());
+            let stopped = cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+            if stopped || remaining.is_zero() {
+                // Drop only this waiter. TDLib may be serving another reader of
+                // the same file, so a global cancelDownloadFile would be unsafe.
+                client.inbox.lock().unwrap().pending.remove(&id);
+                ensure!(!stopped, "Preview superseded");
+                bail!("Telegram request timed out");
             }
-        })?;
+            let slice = if cancel.is_some() {
+                remaining.min(Duration::from_millis(75))
+            } else {
+                remaining
+            };
+            match rx.recv_timeout(slice) {
+                Ok(response) => break response,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    client.inbox.lock().unwrap().pending.remove(&id);
+                    bail!("Telegram is closing");
+                }
+            }
+        };
         ensure!(r["@type"] != "error", "{}", string(&r["message"]));
         Ok(r)
     }
@@ -345,13 +371,21 @@ impl Td {
     }
     // TDLib file IDs are process-local. Resolve the message again after restart,
     // while the persistent encrypted cache keeps serving already-read ranges.
-    pub fn document(&self, chat: i64, part: &Part) -> Result<(i64, i64, u64)> {
+    pub fn document(
+        &self,
+        chat: i64,
+        part: &Part,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<(i64, i64, u64)> {
         let k = (chat, part.mid, part.file);
         if let Some(v) = self.current().inbox.lock().unwrap().file_ids.get(&k) {
             return Ok(*v);
         }
-        let response =
-            self.call(json!({"@type":"getMessage","chat_id":chat,"message_id":part.mid}))?;
+        let response = self.request(
+            json!({"@type":"getMessage","chat_id":chat,"message_id":part.mid}),
+            cancel,
+            Duration::from_secs(if cancel.is_some() { 12 } else { 90 }),
+        )?;
         let doc = &response["content"]["document"];
         let value = (
             num(&doc["document"]["id"]),
@@ -377,7 +411,51 @@ impl Td {
         Ok(value)
     }
     pub fn part(&self, id: i64, offset: u64, n: u64) -> Result<Vec<u8>> {
-        let v=self.call(json!({"@type":"downloadFile","file_id":id,"priority":24,"offset":offset,"limit":n,"synchronous":true}))?;
+        self.fetch_range(id, offset, n, None, 16)
+    }
+    pub fn stream_part(
+        &self,
+        id: i64,
+        offset: u64,
+        n: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+        priority: i64,
+    ) -> Result<Vec<u8>> {
+        // Only read-only ranges may be retried. Never replay a send or edit.
+        for attempt in 0..=1 {
+            ensure!(!cancel.load(Ordering::Relaxed), "Preview superseded");
+            let result = self.fetch_range(id, offset, n, Some(cancel), priority);
+            if attempt == 0
+                && result.as_ref().err().is_some_and(|e| {
+                    let message = e.to_string().to_lowercase();
+                    [
+                        "timed out",
+                        "timeout",
+                        "network",
+                        "connection",
+                        "incomplete telegram range",
+                    ]
+                    .iter()
+                    .any(|kind| message.contains(kind))
+                })
+            {
+                std::thread::sleep(Duration::from_millis(120));
+                continue;
+            }
+            return result;
+        }
+        unreachable!()
+    }
+    fn fetch_range(
+        &self,
+        id: i64,
+        offset: u64,
+        n: u64,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+        priority: i64,
+    ) -> Result<Vec<u8>> {
+        let timeout = if cancel.is_some() { 12 } else { 90 };
+        let v=self.request(json!({"@type":"downloadFile","file_id":id,"priority":priority,"offset":offset,"limit":n,"synchronous":true}),cancel,Duration::from_secs(timeout))?;
         let local = &v["local"];
         let start = num(&local["download_offset"]) as u64;
         ensure!(

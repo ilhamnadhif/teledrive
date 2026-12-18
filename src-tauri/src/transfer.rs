@@ -243,7 +243,11 @@ impl Core {
         if chat == 0 || !self.td.ready() {
             return;
         }
-        let limit = num(&self.settings.lock().unwrap()["parallel"]).clamp(1, 4) as usize;
+        let limit = if self.player.lock().unwrap().busy() {
+            1
+        } else {
+            num(&self.settings.lock().unwrap()["parallel"]).clamp(1, 4) as usize
+        };
         let mut q = self.queue.lock().unwrap();
         let slots = limit.saturating_sub(q.iter().filter(|j| j.state == "Running").count());
         for j in q

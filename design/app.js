@@ -1,5 +1,9 @@
 const native = !!window.__TAURI__;
 const pageSize = 100;
+let offlineIds = new Set();
+function offlinePreview() {
+  return native && filter === "Available offline";
+}
 let limits = { files: pageSize, folders: pageSize };
 const $ = (s) => document.querySelector(s),
   icon = (n) => `<i data-lucide="${n}"></i>`;
@@ -165,6 +169,7 @@ function go(next, push = true) {
   document.body.classList.remove("open");
   render();
   $("#scroll").scrollTop = saved.top || 0;
+  virtualFiles?.update();
 }
 function followHistory(delta) {
   if (!historyStack[pos + delta]) return;
@@ -214,6 +219,11 @@ function wave() {
 }
 const thumbnails = native ? createThumbnails($("#scroll"), viewer) : null;
 function thumb(f, immediate = false) {
+  if (offlinePreview() && f.thumb) {
+    const src = thumbnails.peek(f.id);
+    if (src) return '<img alt="" src="' + src + '">';
+    return '<div class="generic">' + icon(groups.Categories[types[f.type]]) + '</div>';
+  }
   if (thumbnails && f.thumb && !immediate)
     return `<img class="type-${f.type}" data-thumb-id="${f.id}" ${f.hasThumb ? 'data-small="1"' : ''} alt="" decoding="async">`;
   if (f.type === 2) return wave();
@@ -253,7 +263,69 @@ const pageObserver = new IntersectionObserver(
   },
   { root: $("#scroll"), rootMargin: "0px 0px 640px 0px" },
 );
+// Keep small folders simple. Once the fourth page is requested, use the
+// measured row pitch and padding to represent the remaining files.
+let virtualFiles;
+function windowFiles(container, items, markup, bind) {
+  const scroll = $("#scroll");
+  let first = -1, last = -1, frame, columns, pitch, gap;
+  function measure() {
+    const style = getComputedStyle(container);
+    columns = list ? 1 : style.gridTemplateColumns.split(" ").length;
+    gap = list ? 0 : parseFloat(style.rowGap) || 0;
+    const a = container.firstElementChild, b = container.children[columns];
+    if (!a || !container.offsetWidth) return;
+    pitch = b ? b.getBoundingClientRect().top - a.getBoundingClientRect().top :
+      a.getBoundingClientRect().height + gap;
+  }
+  function update(index, offset = 0) {
+    if (!pitch || pitch <= 0) return;
+    const requested = scroll.scrollTop;
+    const origin = container.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+    const y = index == null ? -origin : Math.floor(index / columns) * pitch - offset;
+    const rows = Math.ceil(items.length / columns);
+    const margin = Math.ceil(900 / pitch) + 1;
+    const top = Math.min(rows - 1, Math.max(0, Math.floor(y / pitch) - margin));
+    const bottom = Math.min(rows, Math.max(top + margin + 1,
+      Math.ceil((y + scroll.clientHeight) / pitch) + margin));
+    const from = top * columns, to = Math.min(items.length, bottom * columns);
+    container.style.paddingTop = top * pitch + "px";
+    container.style.paddingBottom = (rows - bottom) * pitch + "px";
+    if (from !== first || to !== last) {
+      first = from;
+      last = to;
+      reconcileCards(container, items.slice(from, to), markup, bind, false);
+    }
+    // Removing the previous rows can temporarily shorten the grid. Restore
+    // the requested position after inserting their replacements.
+    scroll.scrollTop = requested + (index == null ? 0 : origin + y);
+  }
+  function schedule() {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; update(); });
+  }
+  function layout(index, offset) {
+    measure();
+    update(index, offset);
+  }
+  const resize = new ResizeObserver(() => layout());
+  resize.observe(scroll);
+  scroll.addEventListener("scroll", schedule, { passive: true });
+  virtualFiles = {
+    layout, update,
+    dispose() {
+      resize.disconnect();
+      cancelAnimationFrame(frame);
+      scroll.removeEventListener("scroll", schedule);
+      container.style.paddingTop = container.style.paddingBottom = "";
+    },
+  };
+  if (!container.firstElementChild?.classList.contains("file"))
+    reconcileCards(container, items.slice(0, 24), markup, bind, false);
+  layout();
+}
 function stopPaging() {
+  virtualFiles?.dispose();
+  virtualFiles = null;
   pageObserver.disconnect();
   nextPages.clear();
 }
@@ -265,7 +337,7 @@ function reconcileCards(container, rows, markup, bind, append) {
   if (!append) fileCards = new Map();
   const missing = [];
   for (const f of rows) {
-    const stamp = JSON.stringify([f.name, f.type, f.thumb, f.hasThumb, f.length,
+    const stamp = JSON.stringify([offlinePreview(), f.name, f.type, f.thumb, f.hasThumb, f.length,
       f.fav, f.size, f.added]);
     const old = previous.get(f);
     if (old?.stamp === stamp) fileCards.set(f, old);
@@ -283,13 +355,17 @@ function reconcileCards(container, rows, markup, bind, append) {
   });
   draw(template.content);
   if (append || missing.length === rows.length) {
+    if (!append) thumbnails.unwatch(container);
     thumbnails.watch(template.content);
     if (append) container.append(template.content);
     else container.replaceChildren(template.content);
     return;
   }
   for (const [f, card] of previous)
-    if (fileCards.get(f) !== card) card.el.remove();
+    if (fileCards.get(f) !== card) {
+      thumbnails.unwatch(card.el);
+      card.el.remove();
+    }
   let cursor = container.firstElementChild;
   for (const { el } of fileCards.values()) {
     if (el !== cursor) container.insertBefore(el, cursor);
@@ -303,6 +379,8 @@ function renderPages(container, items, key, markup, bind) {
   let shown = 0;
   function append() {
     if (shown) limits[key] += pageSize;
+    if (reuse && items.length > 300 && limits[key] > 300)
+      return windowFiles(container, items, markup, bind);
     const rows = items.slice(shown, limits[key]);
     if (reuse) reconcileCards(container, rows, markup, bind, shown > 0);
     else {
@@ -322,12 +400,13 @@ function renderPages(container, items, key, markup, bind) {
   append();
 }
 function render() {
-  stopPaging();
-  thumbnails?.reset();
   const scroll = $("#scroll");
   const top = scroll.scrollTop;
+  stopPaging();
+  thumbnails?.reset();
   renderContents();
   scroll.scrollTop = top;
+  virtualFiles?.update();
 }
 function renderContents() {
   const term = query.value.trim().toLowerCase(),
@@ -406,7 +485,7 @@ function renderContents() {
       (!inside || f.folder === page) &&
       (page !== "Favorites" || f.fav) &&
       (!types.includes(page) || types[f.type] === page) &&
-      (filter === "All types" || types[f.type] === filter) &&
+      (filter === "All types" || types[f.type] === filter || (offlinePreview() && offlineIds.has(f.id))) &&
       f.name.toLowerCase().includes(term),
   );
   visible.sort((a, b) => {
@@ -424,7 +503,7 @@ function renderContents() {
     const found = new Set(visible);
     for (const f of selected) if (!found.has(f)) selected.delete(f);
   }
-  $("#tools h2").textContent = term ? "Results" : "Files";
+  $("#tools h2").textContent = offlinePreview() ? "Available offline" : term ? "Results" : "Files";
   $("#count").textContent = visible.length;
   $("#sort").innerHTML = icon("arrow-up-down") + order;
   $("#filter").classList.toggle("on", filter !== "All types");
@@ -439,6 +518,7 @@ function renderContents() {
  <div class="thumb">${thumb(f)}${f.length ? `<span class="duration">${icon("play")}${f.length}</span>` : ""}${f.fav ? `<span class="fav">${icon("star")}</span>` : ""}</div>
  <div class="info" style="--ink:${ink[f.type]}">${icon(groups.Categories[types[f.type]])}<div class="label"><span>${esc(f.name)}</span><small class="meta">${bytes(f.size)} &nbsp;·&nbsp; ${date(f.added)}</small></div>${more}</div></div>`,
     (el, f) => {
+      el.fileItem = f;
       actionable(
         el,
         () => (selecting ? toggleFile(f, el) : preview(f)),
@@ -513,10 +593,18 @@ $("#sort").onclick = (e) =>
 $("#filter").onclick = (e) =>
   popup(
     e,
-    ["All types", ...types].map((n) => [
+    ["All types", ...types, ...(native ? ["Available offline"] : [])].map((n) => [
       filter === n ? "check" : "minus",
       n,
-      () => {
+      async () => {
+        if (n === "Available offline") {
+          const chat = activeChat;
+          try {
+            const ids = await invoke("cachedFiles");
+            if (chat !== activeChat) return;
+            offlineIds = new Set(ids);
+          } catch (e) { return reportError(e); }
+        }
         filter = n;
         limits.files = pageSize;
         $("#scroll").scrollTop = 0;
@@ -536,10 +624,15 @@ function switchLayout(toList) {
         )
       : null;
   const offset = anchor?.getBoundingClientRect().top - top;
+  const index = anchor ? visible.indexOf(anchor.fileItem) : -1;
   list = toList;
   grid.classList.toggle("list", list);
   $("#grid").classList.toggle("active", !list);
   $("#list").classList.toggle("active", list);
+  if (virtualFiles) {
+    virtualFiles.layout(index >= 0 ? index : undefined, offset || 0);
+    return;
+  }
   if (anchor) {
     const rect = anchor.getBoundingClientRect();
     scroll.scrollTop += rect.top - top - Math.max(offset, -rect.height / 2);
@@ -716,6 +809,8 @@ function refreshViewerInfo() {
     button.disabled = galleryItems.length < 2;
   $("#viewer footer").textContent =
     `${galleryIndex + 1} / ${galleryItems.length}  ·  ${f.name.split(".").pop().toUpperCase()}  ·  ${bytes(f.size)}  ·  ${date(f.added)}`;
+  if (native && f.type === 1)
+    $("#viewer footer").insertAdjacentHTML("beforeend", '<span id="streamStats" title="TDLib read speed and seconds ready for playback">Preparing video…</span>');
 }
 async function preview(f) {
   if (!f) return;
@@ -740,6 +835,13 @@ async function preview(f) {
  ${f.type === 0 ? galleryControls() : ""}
  <footer></footer>`;
   if (f.type === 0) setupGallery();
+  if (f.type === 1) {
+    const expand = document.createElement("button");
+    expand.title = "Full screen (F) · Seek (←/→) · Volume (↑/↓) · Mute (M)";
+    expand.innerHTML = icon("expand");
+    expand.onclick = toggleGalleryFullscreen;
+    $("#mark").before(expand);
+  }
   draw(viewer);
   if (!viewer.open) viewer.showModal();
   thumbnails?.schedule();
@@ -768,8 +870,15 @@ async function preview(f) {
     refreshViewerInfo();
   };
   const el = $(".canvas");
+  const offline = offlinePreview();
+  const srcUrl = offline ? f.url.replace(/\/preview$/, "/cached") : f.url;
   function fallback() {
     if (!el.isConnected || !viewer.open) return;
+    $("#streamStats")?.remove();
+    if (offline) {
+      el.innerHTML = '<div class="generic">Offline preview unavailable. Clear the filter to retry online.</div>';
+      return;
+    }
     el.innerHTML =
       '<div class="generic">' +
       icon(groups.Categories[types[f.type]]) +
@@ -780,6 +889,12 @@ async function preview(f) {
       el.innerHTML =
         '<div class="generic">Inline preview unavailable<button class="primary">Open in Quick Look</button><small>Uses a temporary full copy</small></div>';
       el.querySelector("button").onclick = () => quickLook(f, false);
+      const retry = document.createElement("button");
+      retry.className = "link";
+      retry.id = "retryPreview";
+      retry.textContent = "Retry preview";
+      retry.onclick = () => preview(f);
+      el.firstChild.append(retry);
       if ([1, 2].includes(f.type)) {
         const alt = document.createElement("button");
         alt.className = "link";
@@ -809,8 +924,9 @@ async function preview(f) {
         if (!el.isConnected || !viewer.open) return;
         if (!img.naturalWidth || !img.naturalHeight) return fallback();
         photoView = mountPhoto(el, img);
+        warmNearbyPhotos();
       };
-      const src = !native && heic(f) ? await decode(f) : f.url;
+      const src = !native && heic(f) ? await decode(f) : srcUrl;
       if (el.isConnected && viewer.open) img.src = src;
     } else if (f.type === 1 || f.type === 2) {
       const tag = f.type === 1 ? "video" : "audio";
@@ -821,7 +937,7 @@ async function preview(f) {
         media.autoplay = false;
         media.playsInline = true;
         media.preload = "auto";
-        stopVideo = prepareVideo(media, f);
+        stopVideo = prepareVideo(media, f, offline);
         media.onerror = () => {
           if (!el.isConnected) return;
           stopVideo?.();
@@ -829,18 +945,20 @@ async function preview(f) {
           fallback();
         };
       } else media.onerror = fallback;
-      media.src = f.url;
+      media.src = srcUrl;
     } else if (/\.zip$/i.test(f.name)) {
-      await showZip(el, f);
+      await showZip(el, { ...f, url: srcUrl });
     } else if (/\.pdf$/i.test(f.name)) {
       el.innerHTML = '<iframe title="PDF preview"></iframe>';
-      el.firstChild.src = f.url;
+      el.firstChild.src = srcUrl;
     } else if (
       native &&
       /\.(txt|md|json|csv|rs|log|py|js|css|xml)$/i.test(f.name)
     ) {
       const pre = document.createElement("pre");
-      pre.textContent = await (await fetch(f.url)).text();
+      const response = await fetch(srcUrl);
+      if (!response.ok) return fallback();
+      pre.textContent = await response.text();
       el.replaceChildren(pre);
     } else if (
       f.local &&
@@ -866,7 +984,7 @@ viewer.onclose = () => {
   const idx = visible.indexOf(previewOrigin);
   previewOrigin = null;
   if (idx >= 0)
-    $("#files").children[idx]?.focus({ preventScroll: true });
+    (native ? fileCards.get(visible[idx])?.el : $("#files").children[idx])?.focus({ preventScroll: true });
 };
 for (const d of [sheet, viewer])
   d.onclick = (e) => {
@@ -891,7 +1009,8 @@ document.addEventListener("keydown", (e) => {
     }
   }
   if (viewer.open) {
-    if (e.target.matches("video,audio")) return;
+    if (videoKey(e, viewer.querySelector("video"))) return;
+    if (e.target.matches("audio")) return;
     if (photoView?.key(e)) return;
     if (e.key === "Escape" && viewer.classList.contains("expanded")) {
       e.preventDefault();

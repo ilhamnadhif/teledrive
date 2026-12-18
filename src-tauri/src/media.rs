@@ -159,16 +159,63 @@ fn sips_image(src: &[u8], small: bool, ext: &str) -> Result<Vec<u8>> {
 const VIDEO_BATCH: u64 = 4 * CHUNK;
 const VIDEO_AHEAD: u64 = 24 * CHUNK;
 
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Regular,
+    Stream,
+    Warm,
+    Cached,
+    Photo,
+}
+
 #[derive(Default)]
 pub struct Playback {
+    ahead: u64,
+    received: u64,
+    foreground: Arc<AtomicBool>,
+    // WebKit frequently reads ~250 KB at a time. Hold only the last eight
+    // decrypted 1 MiB blocks for the active player, never the full movie.
+    hot: std::collections::VecDeque<(String, Vec<u8>)>,
+    photos: Arc<AtomicBool>,
     active: Option<(i64, i64)>,
+    session: Option<(i64, i64)>,
     window: Option<(u64, u64)>,
     cancel: Arc<AtomicBool>,
     running: bool,
 }
 
+impl Playback {
+    pub fn busy(&self) -> bool {
+        self.active.is_some()
+    }
+    pub fn clear_memory(&mut self) {
+        self.hot.clear();
+        self.photos.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Relaxed);
+        self.window = None;
+    }
+    fn remember(&mut self, id: String, bytes: &[u8]) {
+        if self.hot.len() >= 8 {
+            self.hot.pop_front();
+        }
+        self.hot.push_back((id, bytes.to_vec()));
+    }
+}
 impl Core {
-    pub fn playback(&self, chat: i64, id: i64, enabled: bool) -> Result<Value> {
+    pub fn stream_stats(&self, chat: i64, id: i64, ahead: i64) -> Result<Value> {
+        let mut p = self.player.lock().unwrap();
+        if p.active != Some((chat, id)) {
+            return Ok(Value::Null);
+        }
+        if ahead > 0 {
+            p.ahead = (ahead.clamp(4, 64) as u64) * CHUNK;
+        }
+        Ok(
+            json!({"bytes":p.received,"ahead":p.ahead,"memory":p.hot.iter().map(|(_,b)|b.len()).sum::<usize>()}),
+        )
+    }
+
+    pub fn playback(&self, chat: i64, id: i64, enabled: bool, closing: bool) -> Result<Value> {
         if enabled {
             let entry = self.entry(chat, id)?;
             ensure!(
@@ -177,8 +224,17 @@ impl Core {
             );
         }
         let mut player = self.player.lock().unwrap();
-        if enabled || player.active == Some((chat, id)) {
-            player.cancel.store(true, Ordering::Relaxed);
+        if enabled || player.session == Some((chat, id)) {
+            player.clear_memory();
+            // Pausing a WebKit media element does not invalidate its pending HTTP
+            // response. Only interrupt it on close or replacement.
+            if closing || player.session != Some((chat, id)) {
+                player.foreground.store(true, Ordering::Relaxed);
+                player.foreground = Arc::default();
+            }
+            player.session = (!closing).then_some((chat, id));
+            player.ahead = VIDEO_AHEAD;
+            player.received = 0;
             player.cancel = Arc::default();
             player.active = enabled.then_some((chat, id));
             player.window = None;
@@ -188,13 +244,20 @@ impl Core {
 
     // Only one producer follows the player's actual byte requests. A seek
     // replaces its target and closing the viewer drops all pending work.
-    fn buffer_video(self: &Arc<Self>, chat: i64, mid: i64, end: u64, len: u64) {
+    fn buffer_video(
+        self: &Arc<Self>,
+        chat: i64,
+        mid: i64,
+        end: u64,
+        len: u64,
+        session: &Arc<AtomicBool>,
+    ) {
         let start = end.next_multiple_of(CHUNK).min(len);
         let mut p = self.player.lock().unwrap();
-        if p.active != Some((chat, mid)) || start >= len {
+        if p.active != Some((chat, mid)) || !Arc::ptr_eq(session, &p.cancel) || start >= len {
             return;
         }
-        let target = (start + VIDEO_AHEAD).min(len);
+        let target = (start + p.ahead).min(len);
         let cursor = match p.window {
             Some((cursor, old_end)) if start <= old_end && target >= old_end => cursor.max(start),
             _ => start,
@@ -227,7 +290,7 @@ impl Core {
             let (chat, mid) = key;
             let result = self
                 .entry(chat, mid)
-                .and_then(|e| self.read_blocks(chat, &e, start, end, &cancel, true));
+                .and_then(|e| self.read_blocks(chat, &e, start, end, &cancel, ReadMode::Warm));
             if result.is_err() {
                 // Speculation is best effort. Let the foreground request retry.
                 let mut p = self.player.lock().unwrap();
@@ -251,7 +314,7 @@ impl Core {
         end: u64,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>> {
-        self.read_blocks(chat, e, start, end, cancel, false)
+        self.read_blocks(chat, e, start, end, cancel, ReadMode::Regular)
     }
     fn read_blocks(
         &self,
@@ -260,8 +323,36 @@ impl Core {
         start: u64,
         end: u64,
         cancel: &AtomicBool,
-        warm: bool,
+        mode: ReadMode,
     ) -> Result<Vec<u8>> {
+        let warm = mode == ReadMode::Warm;
+        let stream = mode == ReadMode::Stream;
+        let fetch = |file, offset, len| {
+            if mode == ReadMode::Regular {
+                return self.td.part(file, offset, len);
+            }
+            ensure!(mode != ReadMode::Cached, "Not cached");
+            let bytes = self.td.stream_part(
+                file,
+                offset,
+                len,
+                cancel,
+                if warm {
+                    26
+                } else if mode == ReadMode::Photo {
+                    6
+                } else {
+                    32
+                },
+            )?;
+            let mut p = self.player.lock().unwrap();
+            if std::ptr::eq(cancel, p.foreground.as_ref())
+                || std::ptr::eq(cancel, p.cancel.as_ref())
+            {
+                p.received += len;
+            }
+            Ok(bytes)
+        };
         ensure!(start <= end && end <= e.size(), "Invalid range");
         let video = classify(e.name(), string(&e.meta["m"])) == 1;
         let mut out = Vec::new();
@@ -279,6 +370,19 @@ impl Core {
                 let off = idx * CHUNK;
                 let n = (part.size - off).min(CHUNK);
                 let id = format!("{chat}:{}:{}:{idx}", part.mid, part.file);
+                if stream {
+                    let p = self.player.lock().unwrap();
+                    if let Some((_, block)) = p.hot.iter().rev().find(|(k, _)| k == &id) {
+                        let stop = (off + n).min(b);
+                        out.extend_from_slice(
+                            block
+                                .get((pos - off) as usize..(stop - off) as usize)
+                                .context("Invalid memory range")?,
+                        );
+                        pos = stop;
+                        continue;
+                    }
+                }
                 if warm && self.cache.lock().unwrap().contains(&id)? {
                     pos = off + n;
                     continue;
@@ -287,13 +391,18 @@ impl Core {
                 let data = if let Some(block) = hit {
                     block
                 } else {
+                    ensure!(mode != ReadMode::Cached, "Preview no longer cached");
                     let _guard = self.lanes[(part.file as usize) % 16].lock().unwrap();
                     check_cancelled(cancel)?;
                     let again = self.cache.lock().unwrap().get(&id)?;
                     if let Some(block) = again {
                         block
                     } else {
-                        let (file_id, _, _) = self.td.document(chat, part)?;
+                        let (file_id, _, _) = self.td.document(
+                            chat,
+                            part,
+                            (mode != ReadMode::Regular).then_some(cancel),
+                        )?;
                         check_cancelled(cancel)?;
                         // One TDLib round trip per contiguous missing span. Keep
                         // the existing 1 MiB cache keys and encrypted frame layout.
@@ -322,17 +431,14 @@ impl Core {
                             let head = if let Some(h) = hit {
                                 h
                             } else {
-                                let h = self.td.part(file_id, 0, 13)?;
+                                let h = fetch(file_id, 0, 13)?;
                                 self.cache.lock().unwrap().put(&header_id, &h, false)?;
                                 h
                             };
                             check_cancelled(cancel)?;
                             let frames = (stop - off).div_ceil(CHUNK);
-                            let raw = self.td.part(
-                                file_id,
-                                13 + idx * (CHUNK + 20),
-                                stop - off + frames * 20,
-                            )?;
+                            let raw =
+                                fetch(file_id, 13 + idx * (CHUNK + 20), stop - off + frames * 20)?;
                             let mut plain = Vec::with_capacity((stop - off) as usize);
                             for (i, block) in raw.chunks((CHUNK + 20) as usize).enumerate() {
                                 let index = idx + i as u64;
@@ -346,7 +452,7 @@ impl Core {
                             }
                             plain
                         } else {
-                            self.td.part(file_id, off, stop - off)?
+                            fetch(file_id, off, stop - off)?
                         };
                         ensure!(
                             bytes.len() == (stop - off) as usize,
@@ -366,6 +472,17 @@ impl Core {
                     pos = off + n;
                     continue;
                 }
+                if stream && (pos > off || b < off + n) {
+                    let mut p = self.player.lock().unwrap();
+                    if std::ptr::eq(cancel, p.foreground.as_ref()) {
+                        for (i, block) in data.chunks(CHUNK as usize).enumerate() {
+                            p.remember(
+                                format!("{chat}:{}:{}:{}", part.mid, part.file, idx + i as u64),
+                                block,
+                            );
+                        }
+                    }
+                }
                 if pos == off && pos == a && b - pos == n && end - start == n {
                     return Ok(data);
                 }
@@ -381,6 +498,54 @@ impl Core {
         ensure!(warm || out.len() == (end - start) as usize, "Missing part");
         Ok(out)
     }
+    pub fn warm_photos(&self, chat: i64, ids: &Value) -> Result<Value> {
+        let cancel = {
+            let mut p = self.player.lock().unwrap();
+            p.photos.store(true, Ordering::Relaxed);
+            if p.busy() {
+                return Ok(Value::Null);
+            }
+            p.photos = Arc::default();
+            p.photos.clone()
+        };
+        for id in ids.as_array().into_iter().flatten().take(2) {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let e = self.entry(chat, num(id))?;
+            if e.size() <= 8 * CHUNK && classify(e.name(), string(&e.meta["m"])) == 0 {
+                let _ = self.image(chat, &e, false, &extension(&e)?, &cancel, ReadMode::Photo);
+            }
+        }
+        Ok(Value::Null)
+    }
+    pub fn cached_files(&self, chat: i64) -> Result<Value> {
+        let keys = {
+            let cache = self.cache.lock().unwrap();
+            let mut stmt = cache.db.prepare("SELECT id FROM chunks WHERE thumb=0")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>()?
+        };
+        let d = self.drive.read().unwrap();
+        ensure!(chat == d.chat && chat != 0, "Drive changed");
+        let mut available = Vec::new();
+        for (id, e) in &d.files {
+            let Some(first) = e.parts.first() else {
+                continue;
+            };
+            if keys.contains(&format!("image:{chat}:{}:{}:false", first.mid, first.file))
+                || (e.size() > 0
+                    && e.parts.iter().all(|part| {
+                        (0..part.size.div_ceil(CHUNK)).all(|i| {
+                            keys.contains(&format!("{chat}:{}:{}:{i}", part.mid, part.file))
+                        })
+                    }))
+            {
+                available.push(*id);
+            }
+        }
+        Ok(json!(available))
+    }
     pub fn thumbnail(&self, chat: i64, id: i64, ticket: i64) -> Result<Vec<u8>> {
         let e = self.entry(chat, id)?;
         ensure!(
@@ -394,7 +559,7 @@ impl Core {
             ensure!(!jobs.contains_key(&ticket), "Duplicate thumbnail request");
             jobs.insert(ticket, cancel.clone());
         }
-        let result = self.image(chat, &e, true, &ext, &cancel);
+        let result = self.image(chat, &e, true, &ext, &cancel, ReadMode::Regular);
         self.thumbnails.active.lock().unwrap().remove(&ticket);
         result.map(|(bytes, _)| bytes)
     }
@@ -405,6 +570,7 @@ impl Core {
         thumb: bool,
         ext: &str,
         cancel: &AtomicBool,
+        mode: ReadMode,
     ) -> Result<(Vec<u8>, String)> {
         let p = &e.parts[0];
         let key = format!("image:{chat}:{}:{}:{thumb}", p.mid, p.file);
@@ -422,7 +588,7 @@ impl Core {
             None
         };
         if thumb && p.has_thumbnail() {
-            let (_, thumb_id, thumb_size) = self.td.document(chat, p)?;
+            let (_, thumb_id, thumb_size) = self.td.document(chat, p, Some(cancel))?;
             check_cancelled(cancel)?;
             if thumb_id > 0 && (1..2 * CHUNK).contains(&thumb_size) {
                 if let Ok(b) = self.td.part(thumb_id, 0, thumb_size) {
@@ -475,7 +641,7 @@ impl Core {
             !thumb || e.size() <= 24 * CHUNK,
             "Open the original to preview large images"
         );
-        let src = self.read_cancelable(chat, e, 0, e.size(), cancel)?;
+        let src = self.read_blocks(chat, e, 0, e.size(), cancel, mode)?;
         check_cancelled(cancel)?;
         if !thumb
             && matches!(
@@ -508,8 +674,18 @@ impl Core {
             .header("X-Content-Type-Options", "nosniff")
             .header("Cache-Control", "no-store");
         if t == 0 || mode == "thumb" {
-            let (bytes, mime) =
-                self.image(chat, &e, mode == "thumb", &ext, &AtomicBool::new(false))?;
+            let (bytes, mime) = self.image(
+                chat,
+                &e,
+                mode == "thumb",
+                &ext,
+                &AtomicBool::new(false),
+                if mode == "cached" {
+                    ReadMode::Cached
+                } else {
+                    ReadMode::Regular
+                },
+            )?;
             return Ok(builder
                 .header("Content-Type", mime)
                 .header("Content-Length", bytes.len())
@@ -555,14 +731,25 @@ impl Core {
                 .status(206)
                 .header("Content-Range", format!("bytes {a}-{}/{len}", b - 1))
         }
+        let session = if t == 1 && mode != "cached" {
+            let p = self.player.lock().unwrap();
+            (p.session == Some((chat, mid))).then(|| (p.foreground.clone(), p.cancel.clone()))
+        } else {
+            None
+        };
         let body = if head {
             vec![]
+        } else if mode == "cached" {
+            self.read_blocks(chat, &e, a, b, &AtomicBool::new(false), ReadMode::Cached)?
+        } else if let Some((token, epoch)) = session {
+            let data = self.read_blocks(chat, &e, a, b, &token, ReadMode::Stream)?;
+            if b - a >= 64 * 1024 {
+                self.buffer_video(chat, mid, b, len, &epoch);
+            }
+            data
         } else {
             self.read(chat, &e, a, b)?
         };
-        if !head && t == 1 && b - a >= 64 * 1024 {
-            self.buffer_video(chat, mid, b, len);
-        }
         Ok(res.header("Content-Length", b - a).body(body)?)
     }
 }

@@ -485,6 +485,7 @@ function loadDrive(d) {
   const sameDrive = activeChat === d.chat;
   if (!sameDrive) {
     driveGeneration++;
+    offlineIds.clear();
     thumbnails.clear();
     driveFiles.clear();
     selected.clear();
@@ -870,6 +871,8 @@ function desktopAction(act, arg) {
       "Clear cache",
       () => {
         thumbnails.clear();
+        offlineIds.clear();
+        localStorage.removeItem("video-positions");
         invoke("clear").then(readStats).then(render).catch(reportError);
       },
     );
@@ -1070,6 +1073,29 @@ if (native) {
     },
     true,
   );
+  // Timers stop during system sleep. Reconcile when the clock moves
+  // forward again, without restarting paused transfers or re-sending edits.
+  let lastTick = Date.now(), lastRecovery = 0;
+  function recoverDrive() {
+    if (!activeChat || login.open || Date.now() - lastRecovery < 3000) return;
+    lastRecovery = Date.now();
+    viewer.querySelector("video")?.dispatchEvent(new Event("drive-wake"));
+    if (viewer.open && current?.type === 1 && !sheet.open)
+      viewer.querySelector("#retryPreview")?.click();
+    thumbnails.reset();
+    thumbnails.watch($("#files"));
+    thumbnails.schedule();
+    refreshJobs().catch(reportError);
+    if (page === "Storage") readStats().then(() => {
+      if (page === "Storage") render();
+    }).catch(reportError);
+  }
+  window.addEventListener("online", recoverDrive);
+  setInterval(() => {
+    const now = Date.now();
+    if (now - lastTick > 8000) recoverDrive();
+    lastTick = now;
+  }, 2500);
   window.addEventListener("unhandledrejection", (e) => reportError(e.reason));
   setInterval(() => {
     if (activeChat && backups.some((b) => b.interval) && !polling)

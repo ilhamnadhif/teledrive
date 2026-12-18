@@ -23,6 +23,24 @@ mod update;
 use crypto::*;
 use library::*;
 use transfer::*;
+fn disk_usage(path: &Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.blocks() * 512;
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|item| disk_usage(&item.path()))
+        .sum()
+}
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -140,6 +158,9 @@ impl Core {
         d.files.get(&id).cloned().context("File not in index")
     }
     fn cleanup(&self, clear: bool) -> Result<()> {
+        if clear {
+            self.player.lock().unwrap().clear_memory();
+        }
         let settings = self.settings.lock().unwrap().clone();
         let days = num(&settings["days"]).clamp(1, 365) as u64;
         let size = num(&settings["gb"]).clamp(1, 100) as u64 * 1024 * CHUNK;
@@ -147,7 +168,7 @@ impl Core {
             .lock()
             .unwrap()
             .clean(if clear { 0 } else { size }, days)?;
-        if self.td.ready() {
+        if self.td.ready() && (clear || !self.player.lock().unwrap().busy()) {
             let _=self.td.call(json!({"@type":"optimizeStorage","size":0,"ttl":if clear{0}else{120},"count":0,"immunity_delay":if clear{0}else{60}}));
         }
         Ok(())
@@ -190,7 +211,19 @@ impl Core {
             }
             "auth" => self.td.refresh_auth(),
             "myProfile" => self.td.my_profile(),
-            "playback" => self.playback(chat, num(&p["id"]), p["enabled"] == true),
+            "playback" => self.playback(
+                chat,
+                num(&p["id"]),
+                p["enabled"] == true,
+                p["closing"] == true,
+            ),
+            "streamStats" => self.stream_stats(chat, num(&p["id"]), num(&p["ahead"])),
+            "warmPhotos" => self.warm_photos(chat, &p["ids"]),
+            "cachedFiles" => self.cached_files(chat),
+            "diskUsage" => Ok(json!({
+                "telegram": disk_usage(&self.root.join("td-cache")),
+                "previews": (["previews.sqlite","previews.sqlite-wal","previews.sqlite-shm"].iter().map(|name|disk_usage(&self.root.join(name))).sum::<u64>())
+            })),
             "leaveQr" => {
                 let creds: Value = serde_json::from_slice(&open(
                     &self.key,

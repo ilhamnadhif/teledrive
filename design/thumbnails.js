@@ -44,6 +44,12 @@ function createThumbnails(scroll, viewer) {
       observer.observe(img);
     }
   }
+  function unwatch(root) {
+    for (const img of root.querySelectorAll("img[data-thumb-id]")) {
+      observer.unobserve(img);
+      nearby.delete(img);
+    }
+  }
   function reset() {
     observer.disconnect();
     nearby.clear();
@@ -93,7 +99,7 @@ function createThumbnails(scroll, viewer) {
     }
   }
   function candidates() {
-    if (document.hidden) return [];
+    if (document.hidden || offlinePreview()) return [];
     if (viewer.open) return viewer.querySelectorAll(".filmstrip img[data-thumb-id]");
     return nearby;
   }
@@ -170,5 +176,5 @@ function createThumbnails(scroll, viewer) {
   function peek(id) {
     return recent.get(activeChat + "/" + id)?.url;
   }
-  return { watch, reset, schedule, clear, peek };
+  return { watch, unwatch, reset, schedule, clear, peek };
 }

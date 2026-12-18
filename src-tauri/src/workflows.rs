@@ -558,3 +558,125 @@ fn native_video_playback() {
         assert_eq!(metrics["stalls"], 0);
     }
 }
+
+#[test]
+fn offline_requires_complete_cache_and_does_not_fetch_missing_ranges() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = fixture(root.path());
+    sample_image(&c, CHUNK + 3, false);
+    c.drive.write().unwrap().files.get_mut(&42).unwrap().meta["n"] = json!("offline.MOV");
+    let requests = Arc::new(AtomicU64::new(0));
+    let counter = requests.clone();
+    Arc::get_mut(&mut c).unwrap().td = td::Td::fixture(move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        json!({"@type":"error","message":"offline"})
+    });
+    let ids = || c.api("cachedFiles", json!({"chat":-100})).unwrap();
+    c.cache
+        .lock()
+        .unwrap()
+        .put("-100:42:17:0", &vec![5; CHUNK as usize], false)
+        .unwrap();
+    assert_eq!(ids(), json!([]));
+    let read = || {
+        c.media(
+            Request::builder()
+                .uri("media://localhost/-100/42/cached")
+                .header("Range", "bytes=1048575-")
+                .body(vec![])
+                .unwrap(),
+        )
+    };
+    assert!(read().is_err());
+    c.cache
+        .lock()
+        .unwrap()
+        .put("-100:42:17:1", b"end", false)
+        .unwrap();
+    assert_eq!(ids(), json!([42]));
+    assert_eq!(read().unwrap().body(), b"\x05end");
+    assert_eq!(requests.load(Ordering::Relaxed), 0);
+    assert!(c.cached_files(-200).is_err());
+}
+
+#[test]
+fn stream_retries_transient_reads_and_limits_memory() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = fixture(root.path());
+    sample_image(&c, 10 * CHUNK, false);
+    c.drive.write().unwrap().files.get_mut(&42).unwrap().meta["n"] = json!("ram.MOV");
+    let file = root.path().join("ram");
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(10 * CHUNK)
+        .unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let counter = calls.clone();
+    Arc::get_mut(&mut c).unwrap().td = td::Td::fixture(move |r| match string(&r["@type"]) {
+        "getMessage" => json!({"content":{"document":{"document":{"id":17}}}}),
+        "downloadFile" if counter.fetch_add(1, Ordering::Relaxed) == 0 => {
+            json!({"@type":"error","message":"connection interrupted"})
+        }
+        "downloadFile" => json!({"local":{"is_downloading_completed":true,"path":file}}),
+        _ => panic!("Unexpected operation"),
+    });
+    let read = |offset: u64| {
+        c.media(
+            Request::builder()
+                .uri("media://localhost/-100/42/preview")
+                .header("Range", format!("bytes={offset}-{}", offset + 15))
+                .body(vec![])
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    c.playback(-100, 42, true, false).unwrap();
+    for i in 0..10 {
+        assert_eq!(read(i * CHUNK).body().len(), 16);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
+    let stats = c.stream_stats(-100, 42, 9000).unwrap();
+    assert_eq!(stats["ahead"], 64 * CHUNK);
+    assert_eq!(stats["memory"], 8 * CHUNK);
+    assert_eq!(stats["bytes"], 10 * CHUNK);
+    c.cache.lock().unwrap().clean(0, 1).unwrap();
+    read(9 * CHUNK + 128);
+    assert_eq!(calls.load(Ordering::Relaxed), 11);
+    c.playback(-100, 42, false, true).unwrap();
+    c.playback(-100, 42, true, false).unwrap();
+    assert_eq!(c.stream_stats(-100, 42, 1).unwrap()["memory"], 0);
+    read(9 * CHUNK + 128);
+    assert_eq!(calls.load(Ordering::Relaxed), 12);
+}
+
+#[test]
+fn closing_video_releases_the_waiter_while_the_network_is_slow() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = fixture(root.path());
+    sample_image(&c, CHUNK, false);
+    c.drive.write().unwrap().files.get_mut(&42).unwrap().meta["n"] = json!("slow.MOV");
+    let (notify, await_start) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut c).unwrap().td = td::Td::fixture(move |_| {
+        notify.send(()).unwrap();
+        let _ = paused.recv_timeout(Duration::from_secs(4));
+        json!({"@type":"error","message":"stopped"})
+    });
+    c.playback(-100, 42, true, false).unwrap();
+    let worker = c.clone();
+    let task = std::thread::spawn(move || {
+        worker.media(
+            Request::builder()
+                .uri("media://localhost/-100/42/preview")
+                .body(vec![])
+                .unwrap(),
+        )
+    });
+    await_start.recv_timeout(Duration::from_secs(2)).unwrap();
+    let start = std::time::Instant::now();
+    c.playback(-100, 42, false, true).unwrap();
+    let err = task.join().unwrap().unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(err.to_string().contains("superseded"));
+    resume.send(()).unwrap();
+}

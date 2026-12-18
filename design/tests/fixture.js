@@ -31,6 +31,13 @@ window.__TAURI__ = {
         return (await fetch("assets/alps.jpg")).arrayBuffer();
       switch (op) {
         case "cancelThumbnail":
+        case "diskUsage":
+          return { previews: 2000000, telegram: 3000000 };
+        case "cachedFiles":
+          return [1, 2, 3];
+        case "streamStats":
+          return { bytes: 0 };
+        case "warmPhotos":
         case "playback":
         case "shown":
           return null;

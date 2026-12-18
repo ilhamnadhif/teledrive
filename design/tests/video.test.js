@@ -69,3 +69,60 @@ test("Video startup, pause, seek and close track the original chat", async () =>
   delete global.document;
   delete global.activeChat;
 });
+
+test("Adaptive read-ahead reacts to throughput and respects the memory budget", () => {
+  const { bufferPlan } = require("../gallery");
+  const fast = bufferPlan(239300000, 32, 15000000);
+  const slow = bufferPlan(239300000, 32, 3000000);
+  assert.ok(slow.ahead > fast.ahead && slow.start > fast.start);
+  assert.equal(slow.ahead, 64);
+  assert.equal(bufferPlan(100000, 60, 0).ahead, 4);
+  assert.equal(bufferPlan(100000, NaN, 0).ahead, 24);
+});
+
+test("Resume positions are isolated and bounded. Video shortcuts respect bounds", () => {
+  const { videoKey, videoHistory } = require("../gallery");
+  const saved = new Map();
+  global.localStorage = { getItem: k => saved.get(k), setItem: (k, v) => saved.set(k, v) };
+  for (let i = 0; i < 160; i++) videoHistory("chat/" + i, i + 10);
+  assert.equal(videoHistory("chat/0"), 0);
+  assert.equal(videoHistory("chat/159"), 169);
+  assert.equal(videoHistory("other/159"), 0);
+  videoHistory("chat/159", 0);
+  assert.equal(videoHistory("chat/159"), 0);
+  delete global.localStorage;
+  const player = { currentTime: 3, duration: 18, volume: 0.98, muted: true };
+  const press = key => videoKey({ key, shiftKey: true, preventDefault() {} }, player);
+  press("ArrowLeft");
+  assert.equal(player.currentTime, 0);
+  press("ArrowRight");
+  assert.equal(player.currentTime, 18);
+  press("ArrowUp");
+  assert.equal(player.volume, 1);
+  assert.equal(player.muted, false);
+  press("m");
+  assert.equal(player.muted, true);
+});
+
+test("A buffered seek clears the indicator without a second playing event", async () => {
+  global.activeChat = -42;
+  global.invoke = async () => {};
+  global.document = { createElement: () => ({ setAttribute() {}, remove() {} }) };
+  const media = Object.assign(new EventTarget(), {
+    paused: false, readyState: 4, currentTime: 6, duration: 20,
+    buffered: ranges([0, 20]), after(el) { this.indicator = el; },
+  });
+  const close = prepareVideo(media, { id: 21, size: 20480000 });
+  try {
+    for (const event of ["play", "playing", "seeking", "seeked"])
+      media.dispatchEvent(new Event(event));
+    await new Promise(resolve => setTimeout(resolve, 350));
+    assert.equal(media.indicator.hidden, true);
+  } finally {
+    close();
+    await new Promise(resolve => setImmediate(resolve));
+    delete global.activeChat;
+    delete global.invoke;
+    delete global.document;
+  }
+});

@@ -26,26 +26,75 @@ function bufferedAhead(media) {
   return 0;
 }
 
-let stopVideo, playbackUpdates = Promise.resolve();
-function prepareVideo(media, file) {
+// Estimate from the original size and duration. Keep extra time in reserve
+// when recent TDLib reads are close to (or below) the playback rate.
+function bufferPlan(size, duration, rate) {
+  const demand = size / duration;
+  if (!Number.isFinite(demand) || !(demand > 0)) return { ahead: 24, start: 2.5 };
+  const slow = rate > 0 && rate < demand * 1.25;
+  const seconds = slow ? 9 : 5;
+  return {
+    ahead: Math.max(4, Math.min(64, Math.ceil(demand * seconds / 1048576))),
+    start: slow ? 4 : demand > 4000000 ? 2.5 : 1.2,
+  };
+}
+
+function videoHistory(key, position) {
+  try {
+    const store = "video-positions";
+    const entries = JSON.parse(localStorage.getItem(store) || "[]");
+    if (position === undefined) return entries.find(([id]) => id === key)?.[1] || 0;
+    const rows = entries.filter(([id]) => id !== key);
+    if (position > 0) rows.unshift([key, position]);
+    localStorage.setItem(store, JSON.stringify(rows.slice(0, 150)));
+  } catch { return 0; }
+}
+
+function videoKey(e, media) {
+  if (!media || e.metaKey || e.ctrlKey || e.altKey) return false;
+  const key = e.key.toLowerCase();
+  if (key === "arrowleft" || key === "arrowright") {
+    if (!Number.isFinite(media.duration)) return false;
+    const amount = (key === "arrowleft" ? -1 : 1) * (e.shiftKey ? 30 : 5);
+    media.currentTime = Math.max(0, Math.min(media.duration, media.currentTime + amount));
+  } else if (key === "arrowup" || key === "arrowdown") {
+    media.muted = false;
+    media.volume = Math.min(1, Math.max(0, media.volume + (key === "arrowup" ? 0.05 : -0.05)));
+  } else if (key === "m") media.muted = !media.muted;
+  else if (key === "f") toggleGalleryFullscreen();
+  else if (key === " ") {
+    if (media.paused) media.play().catch(() => {});
+    else media.pause();
+  } else return false;
+  e.preventDefault();
+  return true;
+}
+
+let stopVideo, playbackUpdates = Promise.resolve(), stopPhotoWarmup;
+function prepareVideo(media, file, offline = false) {
   const controller = new AbortController();
   const on = (type, fn) =>
     media.addEventListener(type, fn, { signal: controller.signal });
   const chat = activeChat;
-  let active, starting = true, deadline, indicator;
-  function buffer(enabled) {
-    if (enabled === active) return;
-    active = enabled;
-    playbackUpdates = playbackUpdates
-      .then(() => invoke("playback", { chat, id: file.id, enabled }))
-      .catch(() => {}); // Playback still works without speculative reads.
-  }
+  const key = [chat, file.id, file.size, file.added].join("/");
+  let active, starting = true, deadline, indicator, lastSaved = 0, triedResume = false;
+  let previous = 0, measured = Date.now(), speed = 0, polling = false, recovery;
   const status = document.createElement("span");
   status.className = "videoBuffer";
   status.setAttribute("role", "status");
   status.textContent = "Buffering…";
   status.hidden = true;
   media.after(status);
+
+  function buffer(enabled, closing = false) {
+    if (offline || (enabled === active && !closing)) return;
+    active = enabled;
+    previous = 0;
+    measured = Date.now();
+    playbackUpdates = playbackUpdates
+      .then(() => invoke("playback", { chat, id: file.id, enabled, closing }))
+      .catch(() => {});
+  }
   function waiting() {
     if (indicator || (!starting && media.paused)) return;
     indicator = setTimeout(() => (status.hidden = false), 300);
@@ -72,12 +121,57 @@ function prepareVideo(media, file) {
   function checkBuffer() {
     if (!starting || media.readyState < 2) return;
     const remaining = media.duration - media.currentTime;
-    if (bufferedAhead(media) >= Math.min(2.5, remaining - 0.05)) start();
+    const plan = bufferPlan(file.size, media.duration, speed);
+    if (offline || bufferedAhead(media) >= Math.min(plan.start, remaining - 0.05)) start();
     // WebKit may suspend preloading until playback actually starts.
-    else deadline ??= setTimeout(start, 3500);
+    else deadline ??= setTimeout(start, 4000);
   }
+  function remember() {
+    if (!triedResume || !Number.isFinite(media.duration) || media.seeking) return;
+    const time = media.currentTime;
+    videoHistory(key, time >= 3 && time < media.duration - 3 ? time : 0);
+    lastSaved = Date.now();
+  }
+  async function measure() {
+    if (polling || controller.signal.aborted) return;
+    polling = true;
+    try {
+      const plan = bufferPlan(file.size, media.duration, speed);
+      if (active) {
+        const stats = await invoke("streamStats", { chat, id: file.id, ahead: plan.ahead });
+        if (controller.signal.aborted) return;
+        if (stats && active) {
+          const now = Date.now();
+          const rate = Math.max(0, stats.bytes - previous) * 1000 / Math.max(1, now - measured);
+          previous = stats.bytes;
+          measured = now;
+          speed = speed ? speed * 0.55 + rate * 0.45 : rate;
+        }
+      }
+      const label = document.querySelector?.("#streamStats");
+      if (label) {
+        const delivery = offline ? "Offline" : media.paused && !starting ? "Paused" :
+          speed >= 100000 ? (speed / 1000000).toFixed(1) + " MB/s" :
+          speed > 1024 ? Math.round(speed / 1000) + " KB/s" : "0 KB/s";
+        label.textContent = delivery + " · " + bufferedAhead(media).toFixed(1) + "s buffered";
+      }
+    } catch { /* Statistics are optional. */ }
+    finally { polling = false; }
+  }
+  const meter = setInterval(measure, 1000);
+  on("loadedmetadata", () => {
+    if (!triedResume) {
+      triedResume = true;
+      const position = videoHistory(key);
+      if (position >= 3 && position < media.duration - 3) media.currentTime = position;
+    }
+    measure();
+  });
   on("loadeddata", checkBuffer);
-  on("canplay", checkBuffer);
+  on("canplay", () => {
+    if (!starting && !media.seeking) ready();
+    checkBuffer();
+  });
   on("progress", checkBuffer);
   on("play", () => {
     cancelStart();
@@ -90,9 +184,40 @@ function prepareVideo(media, file) {
     if (!media.paused || starting) buffer(true);
     waiting();
   });
+  on("seeked", () => {
+    if (media.readyState >= 3 || (media.paused && !starting)) ready();
+    checkBuffer();
+  });
+  on("timeupdate", () => {
+    if (!media.seeking && media.readyState >= 3 && !media.paused) ready();
+    if (Date.now() - lastSaved > 5000) remember();
+  });
+  on("dblclick", (event) => {
+    if (event.clientY >= media.getBoundingClientRect().bottom - 45) return;
+    event.preventDefault();
+    toggleGalleryFullscreen();
+  });
+  on("drive-wake", () => {
+    if (offline || media.ended || (media.paused && !starting)) return;
+    const at = media.currentTime;
+    buffer(false);
+    buffer(true);
+    clearTimeout(recovery);
+    recovery = setTimeout(() => {
+      if (media.currentTime !== at || media.readyState >= 3 || (media.paused && !starting)) return;
+      cancelStart();
+      const resume = () => {
+        if (at > 0 && at < media.duration) media.currentTime = at;
+        media.play().catch(ready);
+      };
+      media.addEventListener("loadedmetadata", resume, { once: true, signal: controller.signal });
+      media.load();
+    }, 3000);
+  });
   function pause() {
     cancelStart();
     ready();
+    remember();
     buffer(false);
   }
   on("pause", pause);
@@ -101,8 +226,31 @@ function prepareVideo(media, file) {
   buffer(true);
   return () => {
     controller.abort();
-    pause();
+    clearTimeout(recovery);
+    clearInterval(meter);
+    cancelStart();
+    ready();
+    remember();
+    buffer(false, true);
     status.remove();
+  };
+}
+
+function warmNearbyPhotos() {
+  if (!native || filter === "Available offline" || galleryItems.length < 2) return;
+  const chat = activeChat;
+  const ids = [...new Set([1, -1].map(delta =>
+    galleryItems[(galleryIndex + delta + galleryItems.length) % galleryItems.length]
+  ).filter(f => f.type === 0 && f.size <= 8 * 1048576).map(f => f.id))];
+  if (!ids.length) return;
+  let started = false;
+  const timer = setTimeout(() => {
+    started = true;
+    invoke("warmPhotos", { chat, ids }).catch(() => {});
+  }, 450);
+  stopPhotoWarmup = () => {
+    clearTimeout(timer);
+    if (started) invoke("warmPhotos", { chat, ids: [] }).catch(() => {});
   };
 }
 
@@ -111,6 +259,8 @@ let photoView,
   galleryIndex = 0,
   galleryFullscreen = false;
 function disposePreview() {
+  stopPhotoWarmup?.();
+  stopPhotoWarmup = null;
   stopVideo?.();
   stopVideo = null;
   photoView?.dispose();
@@ -156,7 +306,11 @@ function refreshFilmstrip() {
         img.onerror = () => {
           button.textContent = "⋯";
         };
-        if (thumbnails) img.dataset.thumbId = photo.id;
+        if (offlinePreview()) {
+          const src = thumbnails.peek(photo.id);
+          if (src) img.src = src;
+          else img.alt = "…";
+        } else if (thumbnails) img.dataset.thumbId = photo.id;
         else img.src = photo.thumb;
         button.append(img);
       } else button.textContent = "⋯";
@@ -375,4 +529,4 @@ function mountPhoto(canvas, img) {
   };
 }
 if (typeof module !== "undefined")
-  module.exports = { photoBounds, zoomOffset, photoStrip, bufferedAhead, prepareVideo };
+  module.exports = { photoBounds, zoomOffset, photoStrip, bufferedAhead, prepareVideo, videoKey, videoHistory, bufferPlan };

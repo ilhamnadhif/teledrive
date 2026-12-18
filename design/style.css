@@ -1214,3 +1214,26 @@ select {
     width: 30px;
   }
 }
+
+#streamStats {
+  color: #afcaff;
+  padding-left: 15px;
+  border-left: 1px solid #424752;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+#files {
+  overflow-anchor: none;
+}
+@media (max-width: 800px) {
+  #viewer footer:has(#streamStats) {
+    flex-direction: column;
+    gap: 4px;
+    font-size: 12px;
+    height: 58px;
+  }
+  #streamStats {
+    border: none;
+    padding: 0;
+  }
+}

@@ -218,7 +218,7 @@ function storagePage() {
        `<div class="box">${icon(i)}<small>${n}</small><b>${val}</b></div>`,
    )
    .join("")}</div>
- <div class="between"><small>${native ? "Encrypted preview cache · TDLib staging excluded" : "Mac and cache values are simulated."}</small>${btn("Clear cache", "trash-2", "cache", "link")}</div>
+ <div class="between"><small>${native ? '<span id="diskDetail">Calculating disk use…</span>' : "Mac and cache values are simulated."}</small>${btn("Clear cache", "trash-2", "cache", "link")}</div>
  <div class="between heading"><h2>Largest files</h2>${btn("View all", "arrow-right", "largest", "link")}</div>
  <div class="box">${[...files]
    .filter((f) => !f.trash && !f.hidden && !f.archived)
@@ -229,6 +229,12 @@ function storagePage() {
        `<button class="wide" data-do="details:${f.id}"><div class="tile">${thumb(f)}</div><div class="grow"><strong>${esc(f.name)}</strong><small>${esc(path(f))}</small></div>${bytes(f.size)}${icon("chevron-right")}</button>`,
    )
    .join("")}</div>`;
+  if (native) {
+    const detail = $("#diskDetail");
+    invoke("diskUsage").then(({ previews, telegram }) => {
+      detail.textContent = "On disk · Preview database " + bytes(previews) + " · Telegram staging " + bytes(telegram);
+    }).catch(() => { detail.textContent = "Disk usage unavailable"; });
+  }
 }
 function backupPage(term) {
   if (native) return desktopBackups();
@@ -367,7 +373,7 @@ function renderSelection(changed, changedFile) {
   $("#bulk").innerHTML =
     `${btn("Select all", "", "all", "link")}<strong>${arr.length} · ${bytes(sum(arr))}</strong><span class="grow"></span>${arr.length ? action("Favorite", "star", "star") + action("Move", "folder-input", "move") + action(page === "Trash" ? "Restore" : "Trash", page === "Trash" ? "undo-2" : "trash-2", "trash") : ""}${action("Done", "x", "stop")}`;
   if (changed) changed.classList.toggle("checked", selected.has(changedFile));
-  else document.querySelectorAll(".file").forEach((el, i) => markSelected(el, visible[i]));
+  else document.querySelectorAll(".file").forEach((el, i) => markSelected(el, el.fileItem || visible[i]));
   draw($("#bulk"));
 }
 function toggleFile(f, el) {
