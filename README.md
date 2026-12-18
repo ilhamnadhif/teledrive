@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/teledrive/main/install.
 
 ### Manual install
 
-1. [Download TeleDrive v0.1.1 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.1/TeleDrive-0.1.1-macOS-arm64.dmg).
+1. [Download TeleDrive v0.1.2 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.2/TeleDrive-0.1.2-macOS-arm64.dmg).
 2. Open the `.dmg` and drag **TeleDrive** into **Applications**.
 3. Eject the disk image and open **TeleDrive** from **Applications**.
 
@@ -32,7 +32,7 @@ The first scan is read-only. Check your files and folders before enabling change
 
 ## Update
 
-With [GitHub CLI](https://cli.github.com/) signed in, click the refresh icon on the setup screen or choose **Profile → Check for updates**. Select **Install update**, then quit and reopen TeleDrive.
+With [GitHub CLI](https://cli.github.com/) signed in, click the refresh icon on the setup screen or choose **Profile → Check for updates**. Select **Install update**, then **Restart now** or **Later**. If you are updating from v0.1.0 or v0.1.1, quit and reopen TeleDrive once. Starting with v0.1.2, updates replace the app in place.
 
 To update manually, download the latest `.dmg` from [Releases](https://github.com/ilhamnadhif/teledrive/releases/latest), quit TeleDrive, and replace the existing app in its original folder. The Terminal installer uses `~/Applications`. Your local session stays in place.
 

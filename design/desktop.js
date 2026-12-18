@@ -364,6 +364,54 @@ function desktopSettings() {
   sheet.querySelector(".actions button").onclick = () => sheet.close();
   draw();
 }
+function restartPrompt(installed) {
+  dialog(
+    "Update installed",
+    `<p>TeleDrive ${esc(installed)} is ready. Restart TeleDrive to use the new version.</p><p role="alert" hidden></p>`,
+    "Restart now",
+    () => {
+      const button = $("#sheet .primary");
+      const message = $("#sheet [role=alert]");
+      button.disabled = true;
+      button.textContent = "Restarting…";
+      invoke("restart").catch((error) => {
+        message.textContent = String(error);
+        message.hidden = false;
+        button.disabled = false;
+        button.textContent = "Restart now";
+      });
+      return false;
+    },
+  );
+  $("#sheet .actions button").textContent = "Later";
+}
+
+async function installUpdate(next) {
+  dialog(
+    "Installing update",
+    "<p>Downloading and verifying the signed package…</p>",
+    "Close",
+    () => {},
+  );
+  const progress = $("#sheet form");
+  progress.querySelector(".actions").remove();
+  const keepOpen = (e) => e.preventDefault();
+  sheet.addEventListener("cancel", keepOpen);
+  try {
+    await invoke("install", { version: next });
+    if (!progress.isConnected || !sheet.open) return;
+    sheet.close();
+    restartPrompt(next);
+  } catch (error) {
+    if (!progress.isConnected || !sheet.open) return;
+    sheet.close();
+    dialog("Update failed", `<p>${esc(String(error))}</p>`, "Close", () => {});
+    $("#sheet .actions button").hidden = true;
+  } finally {
+    sheet.removeEventListener("cancel", keepOpen);
+  }
+}
+
 async function checkUpdate() {
   dialog(
     "Software update",
@@ -376,33 +424,13 @@ async function checkUpdate() {
     const result = await invoke("check");
     if (!old.isConnected || !sheet.open) return;
     sheet.close();
+    if (result.installed) return restartPrompt(result.installed);
     dialog(
       "Software update",
       `<p>TeleDrive ${esc(result.current)}</p><p>${result.next ? "Version " + esc(result.next) + " is available. The app will verify its signature before installation." : "No newer stable release found."}</p>`,
       result.next ? "Install update" : "Done",
       () => {
-        if (!result.next) return;
-        setTimeout(() => {
-          dialog(
-            "Installing update",
-            "<p>Verifying the signed package…</p>",
-            "Close",
-            () => {},
-          );
-          invoke("install", { version: result.next })
-            .then(() => {
-              sheet.close();
-              dialog(
-                "Update installed",
-                "<p>Quit and reopen TeleDrive to start the new version.</p>",
-                "Done",
-                () => {},
-              );
-            })
-            .catch((e) => {
-              $("#sheet p").textContent = String(e);
-            });
-        }, 10);
+        if (result.next) setTimeout(() => installUpdate(result.next), 0);
       },
     );
   } catch (e) {

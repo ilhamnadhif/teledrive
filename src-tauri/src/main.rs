@@ -63,7 +63,16 @@ impl Core {
         fs::create_dir_all(&root)?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
         let lock = fs::File::create(root.join("app.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("Another TeleDrive instance is active")?;
+        // Launch Services may start the new process just before the old one exits.
+        for attempt in 0..=40 {
+            match fs2::FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && attempt < 40 => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(e).context("Another TeleDrive instance is active"),
+            }
+        }
         let path = root.join("device.key");
         if !path.exists() {
             fs::OpenOptions::new()
@@ -222,7 +231,10 @@ impl Core {
             "quicklook" => self.quicklook(chat, num(&p["id"]), p["convert"] == true),
             "profiles" => Ok(self.profiles(chat)),
             "chooseBackup" | "removeBackup" | "scheduleBackup" => self.backup(op, &p),
-            "check" => update::check(),
+            "check" => match update::pending() {
+                Some(version) => Ok(json!({"installed":version})),
+                None => update::check(),
+            },
             "install" => {
                 ensure!(!self.busy(), "Pause transfers before updating");
                 update::install(string(&p["version"]))?;
@@ -234,10 +246,21 @@ impl Core {
 }
 #[tauri::command]
 async fn drive(
+    app: tauri::AppHandle,
     core: tauri::State<'_, Arc<Core>>,
     op: String,
     p: Value,
 ) -> std::result::Result<Value, String> {
+    if op == "restart" {
+        if update::pending().is_none() {
+            return Err("No installed update is waiting for restart.".into());
+        }
+        if core.busy() {
+            return Err("Pause active transfers before restarting TeleDrive.".into());
+        }
+        app.request_restart();
+        return Ok(Value::Null);
+    }
     let state = core.inner().clone();
     tauri::async_runtime::spawn_blocking(move || state.api(&op, p).map_err(|e| format!("{e:#}")))
         .await
@@ -272,6 +295,15 @@ fn main() {
                 app.path().app_data_dir()?
             };
             let core = Core::init(root, lib)?;
+            if !smoke {
+                if let Ok(exe) = tauri::process::current_binary(&app.env()) {
+                    std::thread::spawn(move || {
+                        if let Some(bundle) = exe.ancestors().nth(3) {
+                            update::migrate_legacy_backups(bundle);
+                        }
+                    });
+                }
+            }
             app.manage(core.clone());
             let bg = core.clone();
             std::thread::spawn(move || loop {
