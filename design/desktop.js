@@ -450,6 +450,7 @@ function loadDrive(d) {
   const sameDrive = activeChat === d.chat;
   if (!sameDrive) {
     driveGeneration++;
+    thumbnails.clear();
     driveFiles.clear();
     selected.clear();
     selecting = false;
@@ -833,6 +834,7 @@ function desktopAction(act, arg) {
       "<p>Your downloads and Telegram files will stay intact.</p>",
       "Clear cache",
       () => {
+        thumbnails.clear();
         invoke("clear").then(readStats).then(render).catch(reportError);
       },
     );
@@ -1054,8 +1056,17 @@ if (native) {
   formStep("welcome", "Opening your local session…", "", "", null);
   readStats()
     .then(checkAuth)
-    .then(() => {
-      if (login.querySelector("form h1")) return invoke("shown");
+    .then(async () => {
+      if (!login.querySelector("form h1")) return;
+      const ready = await invoke("shown");
+      if (ready?.testDrive) {
+        // The isolated macOS smoke test must decode a real binary IPC response.
+        loadDrive(ready.testDrive);
+        go("Images");
+        const img = $("#files img");
+        img.onload = () => invoke("shown", { decoded: img.naturalWidth === 800 });
+        login.close();
+      }
     })
     .catch(reportError);
 }

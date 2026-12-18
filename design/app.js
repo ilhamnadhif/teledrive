@@ -117,12 +117,13 @@ const bytes = (n) =>
         : n >= 1073741824
           ? (n / 1073741824).toFixed(2) + " GB"
           : (n / 1048576).toFixed(1) + " MB";
-const date = (n) =>
-  new Date(n).toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-  });
+const dateFormat = new Intl.DateTimeFormat("en-US", {
+  month: "short",
+  day: "numeric",
+  year: "numeric",
+});
+const date = (n) => Number.isFinite(n) && Math.abs(n) <= 8.64e15
+  ? dateFormat.format(n) : "Unknown date";
 function toast(msg) {
   clearTimeout(timer);
   $("#toast").textContent = msg;
@@ -211,7 +212,10 @@ function wave() {
     "</svg></div>"
   );
 }
-function thumb(f) {
+const thumbnails = native ? createThumbnails($("#scroll"), viewer) : null;
+function thumb(f, immediate = false) {
+  if (thumbnails && f.thumb && !immediate)
+    return `<img class="type-${f.type}" data-thumb-id="${f.id}" ${f.hasThumb ? 'data-small="1"' : ''} alt="" decoding="async">`;
   if (f.type === 2) return wave();
   if (f.thumb)
     return `<img class="type-${f.type}" src="${f.thumb}" alt="" loading="lazy">`;
@@ -253,18 +257,61 @@ function stopPaging() {
   pageObserver.disconnect();
   nextPages.clear();
 }
+// The native bridge preserves file objects on refresh. Keep unchanged cards
+// mounted even when a newly uploaded item moves them down one position.
+let fileCards = new Map();
+function reconcileCards(container, rows, markup, bind, append) {
+  const previous = fileCards;
+  if (!append) fileCards = new Map();
+  const missing = [];
+  for (const f of rows) {
+    const stamp = JSON.stringify([f.name, f.type, f.thumb, f.hasThumb, f.length,
+      f.fav, f.size, f.added]);
+    const old = previous.get(f);
+    if (old?.stamp === stamp) fileCards.set(f, old);
+    else {
+      fileCards.set(f, { stamp });
+      missing.push(f);
+    }
+  }
+  const template = document.createElement("template");
+  template.innerHTML = missing.map(markup).join("");
+  Array.from(template.content.children).forEach((el, i) => {
+    const f = missing[i];
+    bind(el, f);
+    fileCards.get(f).el = el;
+  });
+  draw(template.content);
+  if (append || missing.length === rows.length) {
+    thumbnails.watch(template.content);
+    if (append) container.append(template.content);
+    else container.replaceChildren(template.content);
+    return;
+  }
+  for (const [f, card] of previous)
+    if (fileCards.get(f) !== card) card.el.remove();
+  let cursor = container.firstElementChild;
+  for (const { el } of fileCards.values()) {
+    if (el !== cursor) container.insertBefore(el, cursor);
+    else cursor = cursor.nextElementSibling;
+  }
+  thumbnails.watch(container);
+}
 function renderPages(container, items, key, markup, bind) {
-  container.replaceChildren();
+  const reuse = native && key === "files";
+  if (!reuse) container.replaceChildren();
   let shown = 0;
   function append() {
     if (shown) limits[key] += pageSize;
     const rows = items.slice(shown, limits[key]);
-    const template = document.createElement("template");
-    template.innerHTML = rows.map(markup).join("");
-    const nodes = Array.from(template.content.children);
-    nodes.forEach((el, i) => bind(el, rows[i]));
-    if (shown) draw(template.content);
-    container.append(template.content);
+    if (reuse) reconcileCards(container, rows, markup, bind, shown > 0);
+    else {
+      const template = document.createElement("template");
+      template.innerHTML = rows.map(markup).join("");
+      Array.from(template.content.children).forEach((el, i) => bind(el, rows[i]));
+      if (shown) draw(template.content);
+      container.append(template.content);
+    }
     shown += rows.length;
     if (shown < items.length) {
       const last = container.lastElementChild;
@@ -276,6 +323,7 @@ function renderPages(container, items, key, markup, bind) {
 }
 function render() {
   stopPaging();
+  thumbnails?.reset();
   const scroll = $("#scroll");
   const top = scroll.scrollTop;
   renderContents();
@@ -299,15 +347,20 @@ function renderContents() {
         b.dataset.page === (inside ? "My Drive" : page),
       ),
     );
-  if (renderWorkspace(term)) return;
-  const matches = folders
+  if (renderWorkspace(term)) {
+    thumbnails?.watch($("#workspace"));
+    return;
+  }
+  const matches = (root ? folders : [])
     .map((name, id) => ({ name, id }))
     .filter((f) => f.name.toLowerCase().includes(term));
   $("#folders").hidden = !root || !matches.length;
   const counts = new Map();
-  for (const f of files)
-    if (!f.trash && !f.hidden && !f.archived)
-      counts.set(f.folder, (counts.get(f.folder) || 0) + 1);
+  if (root) {
+    for (const f of files)
+      if (!f.trash && !f.hidden && !f.archived)
+        counts.set(f.folder, (counts.get(f.folder) || 0) + 1);
+  }
   renderPages(
     $(".foldergrid"),
     root ? matches : [],
@@ -388,7 +441,7 @@ function renderContents() {
     (el, f) => {
       actionable(
         el,
-        () => (selecting ? toggleFile(f) : preview(f)),
+        () => (selecting ? toggleFile(f, el) : preview(f)),
         (e) => fileMenu(e, f),
       );
       if (selecting) markSelected(el, f);
@@ -689,6 +742,7 @@ async function preview(f) {
   if (f.type === 0) setupGallery();
   draw(viewer);
   if (!viewer.open) viewer.showModal();
+  thumbnails?.schedule();
   $("#closeViewer").onclick = () => viewer.close();
   $("#closeViewer").focus({ preventScroll: true });
   $(".stage > button:first-child").onclick = () => step(-1);
@@ -738,8 +792,18 @@ async function preview(f) {
   }
   try {
     if (f.type === 0) {
+      // Show a cached rendition while the original is loading.
+      const cached = thumbnails?.peek(f.id);
+      if (cached) {
+        const initial = new Image();
+        initial.alt = f.name;
+        initial.src = cached;
+        el.replaceChildren(initial);
+      }
       const img = new Image();
       img.alt = f.name;
+      img.decoding = "async";
+      img.fetchPriority = "high";
       img.onerror = fallback;
       img.onload = () => {
         if (!el.isConnected || !viewer.open) return;
@@ -791,7 +855,7 @@ viewer.onclose = () => {
   const idx = visible.indexOf(previewOrigin);
   previewOrigin = null;
   if (idx >= 0)
-    document.querySelectorAll(".file")[idx]?.focus({ preventScroll: true });
+    $("#files").children[idx]?.focus({ preventScroll: true });
 };
 for (const d of [sheet, viewer])
   d.onclick = (e) => {

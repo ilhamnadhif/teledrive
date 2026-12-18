@@ -55,6 +55,7 @@ fn fixture(root: &Path) -> Arc<Core> {
         cache: Mutex::new(media::Cache::new(Path::new(":memory:"), [9; 32]).unwrap()),
         change: Default::default(),
         lanes: Default::default(),
+        thumbnails: Default::default(),
         scanned: Default::default(),
         queue: Default::default(),
         profiles: Default::default(),
@@ -239,13 +240,19 @@ fn app_startup() {
     let cmd = std::process::Command::new(
         "target/release/bundle/macos/TeleDrive.app/Contents/MacOS/teledrive",
     )
-    .args(["--smoke-test", "--window-test", "--configured-test"])
+    .args([
+        "--smoke-test",
+        "--window-test",
+        "--configured-test",
+        "--thumbnail-test",
+    ])
     .output()
     .unwrap();
     assert!(
         cmd.status.success()
             && String::from_utf8_lossy(&cmd.stdout).contains("Telegram client stopped")
             && String::from_utf8_lossy(&cmd.stdout).contains("Native shell ready")
+            && String::from_utf8_lossy(&cmd.stdout).contains("Native thumbnail decoded")
             && String::from_utf8_lossy(&cmd.stdout).contains("Window maximize and restore passed"),
         "{}",
         String::from_utf8_lossy(&cmd.stderr)
@@ -278,4 +285,131 @@ fn reads_across_parts_without_fetching_the_original_again() {
     assert!(e.check());
     assert_eq!(c.read(-100, &e, 3, 6).unwrap(), b"def");
     assert!(c.read(-100, &e, 0, 9).is_err());
+}
+
+fn sample_image(c: &Core, size: u64, has_thumb: bool) {
+    let mut d = c.drive.write().unwrap();
+    d.chat = -100;
+    d.files.insert(
+        42,
+        Entry {
+            meta: json!({"n":"sample.HEIC","s":size}),
+            parts: vec![Part {
+                mid: 42,
+                file: 17,
+                size,
+                thumbnail: if has_thumb { 77 } else { 0 },
+                thumb_size: if has_thumb { 3 } else { 0 },
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn thumbnail_prefers_telegram_and_coalesces_concurrent_reads() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = fixture(root.path());
+    sample_image(&c, 32 * CHUNK, true);
+    let requests = Arc::new(AtomicU64::new(0));
+    let counter = requests.clone();
+    let file = root.path().join("thumbnail");
+    fs::write(&file, [0xff, 0xd8, 0xff]).unwrap();
+    Arc::get_mut(&mut c).unwrap().td = td::Td::fixture(move |request| {
+        match string(&request["@type"]) {
+            "getMessage" => {
+                json!({"content":{"document":{"document":{"id":17},"thumbnail":{"file":{"id":77,"size":3}}}}})
+            }
+            "downloadFile" => {
+                assert_eq!(request["file_id"], 77);
+                assert_eq!(request["limit"], 3);
+                counter.fetch_add(1, Ordering::Relaxed);
+                json!({"local":{"is_downloading_completed":true,"path":file}})
+            }
+            _ => json!({"@type":"error","message":"unexpected request"}),
+        }
+    });
+    std::thread::scope(|s| {
+        for ticket in 1..=6 {
+            let app = c.clone();
+            s.spawn(move || {
+                assert_eq!(app.thumbnail(-100, 42, ticket).unwrap(), [0xff, 0xd8, 0xff]);
+            });
+        }
+    });
+    assert_eq!(requests.load(Ordering::Relaxed), 1);
+    assert!(c.thumbnail(-200, 42, 7).is_err());
+}
+
+#[test]
+fn cancelled_thumbnail_stops_before_next_chunk() {
+    let root = tempfile::tempdir().unwrap();
+    let mut c = fixture(root.path());
+    sample_image(&c, 4 * CHUNK, false);
+    let file = root.path().join("chunk");
+    fs::write(&file, vec![17; CHUNK as usize]).unwrap();
+    let (start, wait) = std::sync::mpsc::channel();
+    let (resume, paused) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut c).unwrap().td =
+        td::Td::fixture(move |request| match string(&request["@type"]) {
+            "getMessage" => json!({"content":{"document":{"document":{"id":17}}}}),
+            "downloadFile" => {
+                if request["offset"] != 0 {
+                    return json!({"@type":"error","message":"Read beyond cancellation"});
+                }
+                start.send(()).unwrap();
+                paused.recv_timeout(Duration::from_secs(5)).unwrap();
+                json!({"local":{"is_downloading_completed":true,"path":file}})
+            }
+            _ => json!({"@type":"error","message":"unexpected request"}),
+        });
+    let app = c.clone();
+    let task = std::thread::spawn(move || app.thumbnail(-100, 42, 9));
+    wait.recv_timeout(Duration::from_secs(5)).unwrap();
+    c.api("cancelThumbnail", json!({"ticket":9})).unwrap();
+    resume.send(()).unwrap();
+    assert!(task
+        .join()
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("no longer needed"));
+    // The completed block is still usable by the full preview.
+    assert_eq!(
+        c.read(-100, &c.entry(-100, 42).unwrap(), 0, 2).unwrap(),
+        [17, 17]
+    );
+}
+
+#[test]
+fn cached_heic_thumbnail_and_full_preview_are_independent() {
+    let root = tempfile::tempdir().unwrap();
+    let c = fixture(root.path());
+    let src = include_bytes!("../../design/assets/IMG_4821.HEIC");
+    sample_image(&c, src.len() as u64, false);
+    c.cache
+        .lock()
+        .unwrap()
+        .put("-100:42:17:0", src, false)
+        .unwrap();
+    let thumb = c.thumbnail(-100, 42, 1).unwrap();
+    assert_eq!(&thumb[..2], &[0xff, 0xd8]);
+    let original = c
+        .media(
+            Request::builder()
+                .uri("media://localhost/-100/42/preview")
+                .body(vec![])
+                .unwrap(),
+        )
+        .unwrap();
+    assert_ne!(original.body(), &thumb);
+    assert_eq!(c.thumbnail(-100, 42, 2).unwrap(), thumb);
+    assert_eq!(
+        c.read(-100, &c.entry(-100, 42).unwrap(), 0, src.len() as u64)
+            .unwrap(),
+        src
+    );
+    c.api("clear", json!({})).unwrap();
+    assert_eq!(c.cache.lock().unwrap().size(), 0);
 }

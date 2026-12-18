@@ -47,19 +47,15 @@ function schedule() {
     }
 }
 function split() {
-  return [...types, "Trash"]
-    .map((name, i) => {
-      const arr = files.filter((f) =>
-        i === 6 ? f.trash : !f.trash && f.type === i,
-      );
-      return {
-        name,
-        count: arr.length,
-        color: ink[i] || "#bcc5d0",
-        size: sum(arr),
-      };
-    })
-    .filter((s) => s.count);
+  const groups = [...types, "Trash"].map((name, i) => ({
+    name, count: 0, color: ink[i] || "#bcc5d0", size: 0,
+  }));
+  for (const f of files) {
+    const group = groups[f.trash ? types.length : f.type];
+    group.count++;
+    group.size += f.size || 0;
+  }
+  return groups.filter((s) => s.count);
 }
 function summary() {
   const total = sum(files),
@@ -312,7 +308,7 @@ function details(f, j) {
   ];
   dialog(
     "File details",
-    `<div class="thumb detail">${thumb(f)}</div><strong>${esc(f.name)}</strong><dl>${entries.map(([n, v]) => `<dt>${n}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`,
+    `<div class="thumb detail">${thumb(f, true)}</div><strong>${esc(f.name)}</strong><dl>${entries.map(([n, v]) => `<dt>${n}</dt><dd>${esc(v)}</dd>`).join("")}</dl>`,
     "Preview",
     () => {
       if (!visible.includes(f) || !work.hidden) visible = [f];
@@ -353,22 +349,31 @@ function markSelected(el, file) {
     el.insertAdjacentHTML("afterbegin", '<span class="tick">✓</span>');
   el.classList.toggle("checked", selected.has(file));
 }
-function renderSelection() {
+function renderSelection(changed, changedFile) {
   $("#select").classList.toggle("on", selecting);
   $("#bulk").hidden = !selecting;
-  if (!selecting) return;
+  if (!selecting) {
+    if ($("#files").classList.contains("selecting")) {
+      $("#files").classList.remove("selecting");
+      for (const tick of document.querySelectorAll("#files .tick")) {
+        tick.parentElement.classList.remove("checked");
+        tick.remove();
+      }
+    }
+    return;
+  }
+  $("#files").classList.add("selecting");
   const arr = Array.from(selected);
   $("#bulk").innerHTML =
     `${btn("Select all", "", "all", "link")}<strong>${arr.length} · ${bytes(sum(arr))}</strong><span class="grow"></span>${arr.length ? action("Favorite", "star", "star") + action("Move", "folder-input", "move") + action(page === "Trash" ? "Restore" : "Trash", page === "Trash" ? "undo-2" : "trash-2", "trash") : ""}${action("Done", "x", "stop")}`;
-  document
-    .querySelectorAll(".file")
-    .forEach((el, i) => markSelected(el, visible[i]));
-  draw();
+  if (changed) changed.classList.toggle("checked", selected.has(changedFile));
+  else document.querySelectorAll(".file").forEach((el, i) => markSelected(el, visible[i]));
+  draw($("#bulk"));
 }
-function toggleFile(f) {
+function toggleFile(f, el) {
   if (selected.has(f)) selected.delete(f);
   else selected.add(f);
-  renderSelection();
+  renderSelection(el, f);
 }
 function stopSelect() {
   selected.clear();

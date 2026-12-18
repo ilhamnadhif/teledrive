@@ -50,6 +50,7 @@ function refreshFilmstrip() {
   const strip = $(".filmstrip");
   if (!strip) return;
   strip.replaceChildren();
+  thumbnails?.schedule();
   strip.hidden = galleryItems.length < 2;
   if (!strip.hidden) {
     for (const photo of photoStrip(galleryItems, galleryIndex)) {
@@ -64,7 +65,8 @@ function refreshFilmstrip() {
         img.onerror = () => {
           button.textContent = "⋯";
         };
-        img.src = photo.thumb;
+        if (thumbnails) img.dataset.thumbId = photo.id;
+        else img.src = photo.thumb;
         button.append(img);
       } else button.textContent = "⋯";
       button.onclick = () => {

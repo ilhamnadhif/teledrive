@@ -16,11 +16,14 @@ fn aes(k: &Key) -> LessSafeKey {
 }
 pub fn seal(k: &Key, data: &[u8]) -> Vec<u8> {
     let iv = random::<12>();
-    let mut v = data.to_vec();
-    aes(k)
-        .seal_in_place_append_tag(Nonce::assume_unique_for_key(iv), Aad::empty(), &mut v)
+    let mut v = Vec::with_capacity(data.len() + 28);
+    v.extend_from_slice(&iv);
+    v.extend_from_slice(data);
+    let tag = aes(k)
+        .seal_in_place_separate_tag(Nonce::assume_unique_for_key(iv), Aad::empty(), &mut v[12..])
         .unwrap();
-    [iv.as_slice(), &v].concat()
+    v.extend_from_slice(tag.as_ref());
+    v
 }
 pub fn open(k: &Key, data: &[u8]) -> Result<Vec<u8>> {
     ensure!(data.len() >= 28, "Truncated encrypted record");
@@ -32,7 +35,9 @@ pub fn open(k: &Key, data: &[u8]) -> Result<Vec<u8>> {
             &mut v,
         )
         .map_err(|_| anyhow!("Incorrect key or damaged data"))?;
-    Ok(out.to_vec())
+    let len = out.len();
+    v.truncate(len);
+    Ok(v)
 }
 pub fn recover(b: &[u8], password: &str) -> Result<(usize, Key)> {
     ensure!(
@@ -116,6 +121,21 @@ pub fn encrypt_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cache_records_are_compatible_with_previous_releases() {
+        let k = [71; 32];
+        let iv = [18; 12];
+        let mut data = b"file index".to_vec();
+        aes(&k)
+            .seal_in_place_append_tag(Nonce::assume_unique_for_key(iv), Aad::empty(), &mut data)
+            .unwrap();
+        let old = [iv.as_slice(), &data].concat();
+        let new = seal(&k, b"file index");
+        for record in [old, new] {
+            assert_eq!(open(&k, &record).unwrap(), b"file index");
+            assert_eq!(record.len(), 28 + b"file index".len());
+        }
+    }
     #[test]
     fn frames() {
         let k = random();

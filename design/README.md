@@ -36,3 +36,7 @@ Foto contoh dari Unsplash tercantum di [photos.txt](assets/photos.txt). IMG_4821
 ## Uji pembaruan daftar dan transfer
 
 Di halaman `qa.html`, jalankan `await checkRefresh()` untuk menguji galeri, pilihan file, riwayat folder, dan perubahan yang tiba bersamaan. Jalankan `await checkTransferControls()` untuk memeriksa jeda, lanjutkan, dan dialog pembaruan. Kedua pengujian memakai data simulasi lokal tanpa menulis ke Telegram atau memasang aplikasi.
+
+## Uji thumbnail
+
+Jalankan `await checkThumbnails()` di halaman QA untuk memeriksa prioritas, penghentian permintaan lama, cache memori, dan penggunaan ulang kartu saat isi drive diperbarui. Dari folder `src-tauri`, jalankan `cargo test --locked measure_thumbnail -- --ignored --nocapture` untuk membandingkan konversi lokal pada contoh HEIC yang sama. Pengukuran ini tidak mencakup jaringan Telegram.

@@ -26,8 +26,11 @@ let fixtureAuth = {
 window.__TAURI__ = {
   event: { listen() {} },
   core: {
-    async invoke(_, { op, p }) {
+    async invoke(command, { op, p }) {
+      if (command === "thumbnail")
+        return (await fetch("assets/alps.jpg")).arrayBuffer();
       switch (op) {
+        case "cancelThumbnail":
         case "shown":
           return null;
         case "auth":

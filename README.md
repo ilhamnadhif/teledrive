@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/teledrive/main/install.
 
 ### Manual install
 
-1. [Download TeleDrive v0.1.7 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.7/TeleDrive-0.1.7-macOS-arm64.dmg).
+1. [Download TeleDrive v0.1.8 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.8/TeleDrive-0.1.8-macOS-arm64.dmg).
 2. Open the `.dmg` and drag **TeleDrive** into **Applications**.
 3. Eject the disk image and open **TeleDrive** from **Applications**.
 
@@ -33,6 +33,8 @@ The first scan is read-only. Check your files and folders before enabling change
 ## Browse files
 
 Scroll through files and folders in grid or list view. TeleDrive adds the next 100 items as you approach the end of each section. Collapse **Folders** to jump straight to your files.
+
+Visible thumbnails load first. TeleDrive reuses recent thumbnails in memory and stores an encrypted preview cache on this Mac. When Telegram has no thumbnail, generating one may require downloading the full photo. This can take longer on the first visit.
 
 ## Photo gallery
 

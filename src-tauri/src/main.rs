@@ -50,6 +50,7 @@ struct Core {
     cache: Mutex<media::Cache>,
     change: Mutex<()>,
     lanes: [Mutex<()>; 16],
+    thumbnails: media::Thumbnails,
     scanned: AtomicU64,
     queue: Mutex<Vec<Job>>,
     profiles: Mutex<Vec<Backup>>,
@@ -112,6 +113,7 @@ impl Core {
             drive: Default::default(),
             change: Default::default(),
             lanes: Default::default(),
+            thumbnails: Default::default(),
             scanned: Default::default(),
             queue: Mutex::new(queue),
             profiles: Mutex::new(profiles),
@@ -151,7 +153,17 @@ impl Core {
     fn api(self: &Arc<Self>, op: &str, p: Value) -> Result<Value> {
         let chat = num(&p["chat"]);
         match op {
+            "cancelThumbnail" => {
+                self.thumbnails.cancel(num(&p["ticket"]));
+                Ok(Value::Null)
+            }
             "shown" => {
+                if UI_READY.load(Ordering::Relaxed) == 2 {
+                    if p["decoded"] != true {
+                        return Ok(json!({"testDrive": self.drive.read().unwrap().ui()}));
+                    }
+                    println!("Native thumbnail decoded");
+                }
                 UI_READY.store(1, Ordering::Relaxed);
                 Ok(Value::Null)
             }
@@ -275,6 +287,24 @@ impl Core {
         }
     }
 }
+// Return binary data directly. Image bytes never go through JSON or base64.
+#[tauri::command]
+async fn thumbnail(
+    core: tauri::State<'_, Arc<Core>>,
+    chat: i64,
+    id: i64,
+    ticket: i64,
+) -> std::result::Result<tauri::ipc::Response, String> {
+    let state = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        state
+            .thumbnail(chat, id, ticket)
+            .map(tauri::ipc::Response::new)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 #[tauri::command]
 async fn drive(
     app: tauri::AppHandle,
@@ -360,6 +390,34 @@ fn main() {
                 app.path().app_data_dir()?
             };
             let core = Core::init(root, lib)?;
+            if smoke && std::env::args().any(|v| v == "--thumbnail-test") {
+                // Use only the bundled login background and the isolated test cache.
+                let sample = app
+                    .asset_resolver()
+                    .get("assets/alps.jpg".into())
+                    .context("Missing test image")?;
+                let size = sample.bytes().len() as u64;
+                core.cache
+                    .lock()
+                    .unwrap()
+                    .put("-100:42:17:0", sample.bytes(), false)?;
+                let mut d = core.drive.write().unwrap();
+                d.chat = -100;
+                d.files.insert(
+                    42,
+                    Entry {
+                        meta: json!({"s":size,"n":"Sample.jpg"}),
+                        parts: vec![Part {
+                            mid: 42,
+                            file: 17,
+                            size,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                );
+                UI_READY.store(2, Ordering::Relaxed);
+            }
             if smoke && std::env::args().any(|v| v == "--configured-test") {
                 // Synthetic, unauthenticated TDLib instance in the smoke test tempdir.
                 core.td.configure_dc(
@@ -423,7 +481,7 @@ fn main() {
                 });
             });
         })
-        .invoke_handler(tauri::generate_handler![drive])
+        .invoke_handler(tauri::generate_handler![drive, thumbnail])
         .build(tauri::generate_context!())
         .expect("Cannot start TeleDrive")
         .run(move |app, event| {

@@ -426,7 +426,9 @@ impl Core {
                 index: i,
                 size,
                 offset,
-                ..Default::default()
+                thumbnail: num(&sent["content"]["document"]["thumbnail"]["file"]["id"]),
+                thumb_size: num(&sent["content"]["document"]["thumbnail"]["file"]["size"]).max(0)
+                    as u64,
             });
             let mut q = self.queue.lock().unwrap();
             let current = q.iter_mut().find(|x| x.id == j.id).context("Stopped")?;

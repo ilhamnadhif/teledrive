@@ -94,6 +94,11 @@ pub fn classify(name: &str, mime: &str) -> u8 {
         },
     }
 }
+impl Part {
+    pub fn has_thumbnail(&self) -> bool {
+        self.thumbnail > 0 && (1..2 * CHUNK).contains(&self.thumb_size)
+    }
+}
 impl Entry {
     pub fn size(&self) -> u64 {
         self.meta["s"].as_u64().unwrap_or(0)
@@ -126,7 +131,7 @@ impl Entry {
         let t = classify(self.name(), string(&m["m"]));
         let d = num(&m["d"]) / 1000;
         let base = format!("media://localhost/{chat}/{id}");
-        json!({"id":id,"name":self.name(),"type":t,"size":self.size(),"path":string(&m["p"]),"added":num(&m["ct"]),"trash":num(&m["tr"])>0,"fav":m["fv"]==true,"archived":m["ar"]==true,"hidden":m["hd"]==true,"secure":self.scope.is_some(),"length":if d>0{format!("{}:{:02}",d/60,d%60)}else{String::new()},"url":format!("{base}/preview"),"thumb":if t==0||t==1{Some(format!("{base}/thumb"))}else{None}})
+        json!({"id":id,"name":self.name(),"type":t,"size":self.size(),"path":string(&m["p"]),"added":num(&m["ct"]),"trash":num(&m["tr"])>0,"fav":m["fv"]==true,"archived":m["ar"]==true,"hidden":m["hd"]==true,"secure":self.scope.is_some(),"length":if d>0{format!("{}:{:02}",d/60,d%60)}else{String::new()},"url":format!("{base}/preview"),"hasThumb":self.parts[0].has_thumbnail(),"thumb":if t==0||t==1{Some(format!("{base}/thumb"))}else{None}})
     }
 }
 pub fn folder_paths(state: &Value) -> HashMap<String, String> {

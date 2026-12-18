@@ -1,6 +1,34 @@
 use super::*;
+use std::sync::atomic::AtomicBool;
+
+use core_foundation::{
+    base::TCFType,
+    data::{CFData, CFDataRef},
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use tauri::http::{Request, Response};
+
+#[derive(Default)]
+pub struct Thumbnails {
+    active: Mutex<HashMap<i64, Arc<AtomicBool>>>,
+    // Separate from the range locks: generating a thumbnail can itself read ranges.
+    lanes: [Mutex<()>; 32],
+}
+impl Thumbnails {
+    pub fn cancel(&self, ticket: i64) {
+        if let Some(flag) = self.active.lock().unwrap().get(&ticket) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        "Thumbnail no longer needed"
+    );
+    Ok(())
+}
+
 pub struct Cache {
     db: Connection,
     key: Key,
@@ -16,24 +44,32 @@ impl Cache {
         Ok(Self { db, key })
     }
     pub fn get(&self, id: &str) -> Result<Option<Vec<u8>>> {
-        let val: Option<Vec<u8>> = self
+        let row = self
             .db
-            .query_row("SELECT data FROM chunks WHERE id=?", [id], |r| r.get(0))
+            .prepare_cached("SELECT at,data FROM chunks WHERE id=?")?
+            .query_row([id], |r| {
+                let at: u64 = r.get(0)?;
+                let data = r.get_ref(1)?.as_blob()?;
+                Ok((at, open(&self.key, data).ok()))
+            })
             .optional()?;
-        if let Some(b) = val {
-            if let Ok(plain) = open(&self.key, &b) {
-                self.db
-                    .execute("UPDATE chunks SET at=? WHERE id=?", params![now(), id])?;
-                return Ok(Some(plain));
-            }
+        let Some((at, bytes)) = row else {
+            return Ok(None);
+        };
+        // Expiry is in days. Avoid rewriting a SQLite page for every video
+        // range hit or every revisit to the same row of thumbnails.
+        let time = now();
+        if bytes.is_some() && time.saturating_sub(at) >= 60_000 {
+            self.db
+                .prepare_cached("UPDATE chunks SET at=? WHERE id=?")?
+                .execute(params![time, id])?;
         }
-        Ok(None)
+        Ok(bytes)
     }
     pub fn put(&self, id: &str, data: &[u8], thumb: bool) -> Result<()> {
-        self.db.execute(
-            "INSERT OR REPLACE INTO chunks VALUES(?,?,?,?)",
-            params![id, thumb, now(), seal(&self.key, data)],
-        )?;
+        self.db
+            .prepare_cached("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?)")?
+            .execute(params![id, thumb, now(), seal(&self.key, data)])?;
         Ok(())
     }
     pub fn size(&self) -> u64 {
@@ -82,7 +118,21 @@ pub fn range(header: Option<&str>, len: u64) -> Result<(u64, u64)> {
     ensure!(start < end, "Range outside file");
     Ok((start, end))
 }
+extern "C" {
+    fn TDCreatePreview(bytes: *const u8, length: usize, small: bool) -> CFDataRef;
+}
 fn render_image(src: &[u8], small: bool, ext: &str) -> Result<Vec<u8>> {
+    // SAFETY: the synchronous ImageIO bridge borrows src only until return.
+    // Its non-null result is retained once and transferred to CFData.
+    let data = unsafe { TDCreatePreview(src.as_ptr(), src.len(), small) };
+    if !data.is_null() {
+        let jpeg = unsafe { CFData::wrap_under_create_rule(data) };
+        return Ok(jpeg.bytes().to_vec());
+    }
+    // Keep the previous converter for formats ImageIO could not thumbnail.
+    sips_image(src, small, ext)
+}
+fn sips_image(src: &[u8], small: bool, ext: &str) -> Result<Vec<u8>> {
     let tmp = tempfile::tempdir()?;
     let path = tmp.path().join(format!("source.{ext}"));
     fs::write(&path, src)?;
@@ -102,8 +152,18 @@ fn render_image(src: &[u8], small: bool, ext: &str) -> Result<Vec<u8>> {
 }
 impl Core {
     pub fn read(&self, chat: i64, e: &Entry, start: u64, end: u64) -> Result<Vec<u8>> {
+        self.read_cancelable(chat, e, start, end, &AtomicBool::new(false))
+    }
+    fn read_cancelable(
+        &self,
+        chat: i64,
+        e: &Entry,
+        start: u64,
+        end: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>> {
         ensure!(start <= end && end <= e.size(), "Invalid range");
-        let mut out = Vec::with_capacity((end - start) as usize);
+        let mut out = Vec::new();
         for part in e
             .parts
             .iter()
@@ -113,6 +173,7 @@ impl Core {
             let b = (end - part.offset).min(part.size);
             let mut pos = a;
             while pos < b {
+                check_cancelled(cancel)?;
                 let idx = pos / CHUNK;
                 let off = idx * CHUNK;
                 let n = (part.size - off).min(CHUNK);
@@ -122,11 +183,13 @@ impl Core {
                     block
                 } else {
                     let _guard = self.lanes[(part.file as usize) % 16].lock().unwrap();
+                    check_cancelled(cancel)?;
                     let again = self.cache.lock().unwrap().get(&id)?;
                     if let Some(block) = again {
                         block
                     } else {
                         let (file_id, _, _) = self.td.document(chat, part)?;
+                        check_cancelled(cancel)?;
                         let bytes = if let Some(s) = e.scope {
                             let d = self.drive.read().unwrap();
                             ensure!(d.chat == chat, "Drive changed");
@@ -141,6 +204,7 @@ impl Core {
                                 self.cache.lock().unwrap().put(&header_id, &h, false)?;
                                 h
                             };
+                            check_cancelled(cancel)?;
                             let frame_bytes =
                                 self.td.part(file_id, 13 + idx * (CHUNK + 20), n + 20)?;
                             frame(&k, &head, idx as u32, off + n == part.size, &frame_bytes)?
@@ -152,6 +216,12 @@ impl Core {
                         bytes
                     }
                 };
+                if pos == off && pos == a && b - pos == n && end - start == n {
+                    return Ok(data);
+                }
+                if out.is_empty() {
+                    out.reserve_exact((end - start) as usize);
+                }
                 let take = (b - pos).min(n - (pos - off)) as usize;
                 let i = (pos - off) as usize;
                 out.extend_from_slice(data.get(i..i + take).context("Invalid cached range")?);
@@ -161,26 +231,65 @@ impl Core {
         ensure!(out.len() == (end - start) as usize, "Missing part");
         Ok(out)
     }
-    fn image(&self, chat: i64, e: &Entry, thumb: bool, ext: &str) -> Result<(Vec<u8>, String)> {
+    pub fn thumbnail(&self, chat: i64, id: i64, ticket: i64) -> Result<Vec<u8>> {
+        let e = self.entry(chat, id)?;
+        ensure!(
+            classify(e.name(), string(&e.meta["m"])) <= 1,
+            "No thumbnail"
+        );
+        let ext = extension(&e)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut jobs = self.thumbnails.active.lock().unwrap();
+            ensure!(!jobs.contains_key(&ticket), "Duplicate thumbnail request");
+            jobs.insert(ticket, cancel.clone());
+        }
+        let result = self.image(chat, &e, true, &ext, &cancel);
+        self.thumbnails.active.lock().unwrap().remove(&ticket);
+        result.map(|(bytes, _)| bytes)
+    }
+    fn image(
+        &self,
+        chat: i64,
+        e: &Entry,
+        thumb: bool,
+        ext: &str,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<u8>, String)> {
         let p = &e.parts[0];
         let key = format!("image:{chat}:{}:{}:{thumb}", p.mid, p.file);
         if let Some(b) = self.cache.lock().unwrap().get(&key)? {
             return Ok((b, "image/jpeg".into()));
         }
-        if thumb && p.thumbnail > 0 && p.thumb_size > 0 && p.thumb_size < 2 * CHUNK {
-            let (_, thumb_id, thumb_size) = self.td.document(chat, p)?;
-            if let Ok(b) = self.td.part(thumb_id, 0, thumb_size.min(2 * CHUNK)) {
-                self.cache.lock().unwrap().put(&key, &b, true)?;
+        let _lane = if thumb {
+            let lane = self.thumbnails.lanes[p.file as usize % 32].lock().unwrap();
+            check_cancelled(cancel)?;
+            if let Some(b) = self.cache.lock().unwrap().get(&key)? {
                 return Ok((b, "image/jpeg".into()));
+            }
+            Some(lane)
+        } else {
+            None
+        };
+        if thumb && p.has_thumbnail() {
+            let (_, thumb_id, thumb_size) = self.td.document(chat, p)?;
+            check_cancelled(cancel)?;
+            if thumb_id > 0 && (1..2 * CHUNK).contains(&thumb_size) {
+                if let Ok(b) = self.td.part(thumb_id, 0, thumb_size) {
+                    self.cache.lock().unwrap().put(&key, &b, true)?;
+                    return Ok((b, "image/jpeg".into()));
+                }
             }
         }
         let kind = classify(e.name(), string(&e.meta["m"]));
         if kind == 1 {
-            let b = self.read(chat, e, 0, e.size().min(3 * CHUNK))?;
+            let converter = ffmpeg()?;
+            let b = self.read_cancelable(chat, e, 0, e.size().min(3 * CHUNK), cancel)?;
+            check_cancelled(cancel)?;
             let tmp = tempfile::tempdir()?;
             let file = tmp.path().join("video.mov");
             fs::write(&file, b)?;
-            let data = std::process::Command::new(ffmpeg()?)
+            let data = std::process::Command::new(converter)
                 .args([
                     "-v",
                     "error",
@@ -216,7 +325,8 @@ impl Core {
             !thumb || e.size() <= 24 * CHUNK,
             "Open the original to preview large images"
         );
-        let src = self.read(chat, e, 0, e.size())?;
+        let src = self.read_cancelable(chat, e, 0, e.size(), cancel)?;
+        check_cancelled(cancel)?;
         if !thumb
             && matches!(
                 ext,
@@ -240,11 +350,7 @@ impl Core {
         let mid = fields.next().context("id")?.parse::<i64>()?;
         let mode = fields.next().unwrap_or("");
         let e = self.entry(chat, mid)?;
-        let ext = e.name().rsplit('.').next().unwrap_or("").to_lowercase();
-        ensure!(
-            ext.len() <= 16 && ext.chars().all(|c| c.is_ascii_alphanumeric()),
-            "Invalid extension"
-        );
+        let ext = extension(&e)?;
         let t = classify(e.name(), string(&e.meta["m"]));
         let head = r.method() == "HEAD";
         let builder = Response::builder()
@@ -252,7 +358,8 @@ impl Core {
             .header("X-Content-Type-Options", "nosniff")
             .header("Cache-Control", "no-store");
         if t == 0 || mode == "thumb" {
-            let (bytes, mime) = self.image(chat, &e, mode == "thumb", &ext)?;
+            let (bytes, mime) =
+                self.image(chat, &e, mode == "thumb", &ext, &AtomicBool::new(false))?;
             return Ok(builder
                 .header("Content-Type", mime)
                 .header("Content-Length", bytes.len())
@@ -305,6 +412,19 @@ impl Core {
         };
         Ok(res.header("Content-Length", b - a).body(body)?)
     }
+}
+fn extension(e: &Entry) -> Result<String> {
+    let ext = e
+        .name()
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ensure!(
+        ext.len() <= 16 && ext.chars().all(|c| c.is_ascii_alphanumeric()),
+        "Invalid extension"
+    );
+    Ok(ext)
 }
 pub fn ffmpeg() -> Result<&'static str> {
     ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
@@ -465,11 +585,67 @@ mod tests {
         assert!(file.metadata().unwrap().len() > 1024);
     }
     #[test]
+    fn repeated_hits_do_not_rewrite_cache() {
+        let c = Cache::new(Path::new(":memory:"), [1; 32]).unwrap();
+        c.put("test", b"jpeg", true).unwrap();
+        let before = c.db.total_changes();
+        for _ in 0..100 {
+            assert_eq!(c.get("test").unwrap().unwrap(), b"jpeg");
+        }
+        assert_eq!(before, c.db.total_changes());
+        c.db.execute("UPDATE chunks SET at=1", []).unwrap();
+        c.get("test").unwrap();
+        assert_eq!(before + 2, c.db.total_changes());
+        c.clean(0, 1).unwrap();
+        assert_eq!(c.get("test").unwrap(), None);
+    }
+
+    #[test]
+    #[ignore = "local comparison of ImageIO with the previous converter"]
+    fn measure_thumbnail() {
+        let src = include_bytes!("../../design/assets/IMG_4821.HEIC");
+        for (name, convert) in [
+            (
+                "sips",
+                sips_image as fn(&[u8], bool, &str) -> Result<Vec<u8>>,
+            ),
+            ("ImageIO", render_image),
+        ] {
+            let mut times = Vec::new();
+            let mut bytes = 0;
+            for _ in 0..10 {
+                let start = std::time::Instant::now();
+                bytes = convert(src, true, "heic").unwrap().len();
+                times.push(start.elapsed());
+            }
+            times.sort();
+            eprintln!(
+                "{name} median {:?}, {bytes} bytes",
+                (times[4] + times[5]) / 2
+            );
+        }
+    }
+
+    #[test]
     fn heic() {
         let src = include_bytes!("../../design/assets/IMG_4821.HEIC");
         for s in [true, false] {
             let b = render_image(src, s, "heic").unwrap();
             assert_eq!(&b[..2], &[255, 216]);
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("preview.jpg");
+            fs::write(&path, b).unwrap();
+            let out = std::process::Command::new("/usr/bin/sips")
+                .args(["-g", "pixelWidth"])
+                .arg(path)
+                .output()
+                .unwrap();
+            let width = if s {
+                "pixelWidth: 800"
+            } else {
+                "pixelWidth: 1200"
+            };
+            assert!(String::from_utf8_lossy(&out.stdout).contains(width));
         }
     }
 }
