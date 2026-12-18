@@ -461,12 +461,12 @@ mod tests {
     fn compatible_video() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("hd.mp4");
-        compatible_copy(Path::new("../assets/ocean.mp4"), &file, false).unwrap();
+        compatible_copy(Path::new("../design/assets/ocean.mp4"), &file, false).unwrap();
         assert!(file.metadata().unwrap().len() > 1024);
     }
     #[test]
     fn heic() {
-        let src = include_bytes!("../../assets/IMG_4821.HEIC");
+        let src = include_bytes!("../../design/assets/IMG_4821.HEIC");
         for s in [true, false] {
             let b = render_image(src, s, "heic").unwrap();
             assert_eq!(&b[..2], &[255, 216]);

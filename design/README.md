@@ -1,6 +1,6 @@
 # TeleDrive · Prototipe macOS
 
-Jalankan dari direktori ini dengan `python3 -m http.server 4173 --bind 127.0.0.1`, lalu buka [prototipe](http://127.0.0.1:4173/). Gunakan HTTP lokal agar browser dapat memuat modul HEIC dan berkas contoh.
+Jalankan dari root proyek dengan `python3 -m http.server 4173 --bind 127.0.0.1`, lalu buka [prototipe](http://127.0.0.1:4173/design/). Gunakan HTTP lokal agar browser dapat memuat modul HEIC dan berkas contoh.
 
 Klik kartu file untuk membuka pratinjau. Gunakan panah kiri dan kanan untuk berpindah, Esc untuk menutup, dan ⌘K untuk mencari. Saat kartu mendapat fokus melalui Tab, spasi membuka pratinjau. Menu titik tiga berisi aksi file. Upload dan drag-and-drop menerima berkas lokal tanpa filter ekstensi. Memuat ulang halaman menghapus perubahan sesi. Tidak ada login, sinkronisasi, atau operasi terhadap akun Telegram.
 
@@ -22,9 +22,9 @@ Foto contoh dari Unsplash tercantum di [photos.txt](assets/photos.txt). IMG_4821
 
 ## Tur antarmuka
 
-- [Login dan pemulihan](http://127.0.0.1:4173/#login) menggunakan contoh kredensial tetap dan ilustrasi kode QR. Lanjutkan melalui QR atau telepon, buka channel contoh, pulihkan kunci dan periksa indeks. Pilih profil di sidebar untuk mengulang.
-- [My Drive](http://127.0.0.1:4173/#drive) menyediakan pemilihan banyak file, favorit, pindah, arsip, sembunyikan, sampah, dan pemulihan. Hidden hanya mengubah tampilan. ZIP biasa dapat menampilkan hingga 200 nama entri, tanpa ekstraksi.
-- [Pending](http://127.0.0.1:4173/#pending) menampilkan upload yang masih ada di antrean. [Transfers](http://127.0.0.1:4173/#transfers) atau ⌘J menampilkan seluruh antrean. Gunakan Resume all, Pause, Retry atau Cancel. Kecepatan dan durasi disimulasikan. Download dari penampil menyimpan file melalui browser dan mencatat permintaan di riwayat demo.
-- [Storage](http://127.0.0.1:4173/#storage) menjumlahkan ukuran file contoh dan file lokal yang selesai masuk ke drive, termasuk sampah. Diagram menunjukkan proporsi menurut kategori, bukan persentase kuota. Cache dan ruang kosong Mac memakai nilai contoh.
-- [Backups](http://127.0.0.1:4173/#backups) memproses pilihan folder lokal untuk sesi ini. Back up membuat antrean manual. Jadwal, sinkronisasi Telegram, dan akses latar belakang belum aktif.
+- [Login dan pemulihan](http://127.0.0.1:4173/design/#login) menggunakan contoh kredensial tetap dan ilustrasi kode QR. Lanjutkan melalui QR atau telepon, buka channel contoh, pulihkan kunci dan periksa indeks. Pilih profil di sidebar untuk mengulang.
+- [My Drive](http://127.0.0.1:4173/design/#drive) menyediakan pemilihan banyak file, favorit, pindah, arsip, sembunyikan, sampah, dan pemulihan. Hidden hanya mengubah tampilan. ZIP biasa dapat menampilkan hingga 200 nama entri, tanpa ekstraksi.
+- [Pending](http://127.0.0.1:4173/design/#pending) menampilkan upload yang masih ada di antrean. [Transfers](http://127.0.0.1:4173/design/#transfers) atau ⌘J menampilkan seluruh antrean. Gunakan Resume all, Pause, Retry atau Cancel. Kecepatan dan durasi disimulasikan. Download dari penampil menyimpan file melalui browser dan mencatat permintaan di riwayat demo.
+- [Storage](http://127.0.0.1:4173/design/#storage) menjumlahkan ukuran file contoh dan file lokal yang selesai masuk ke drive, termasuk sampah. Diagram menunjukkan proporsi menurut kategori, bukan persentase kuota. Cache dan ruang kosong Mac memakai nilai contoh.
+- [Backups](http://127.0.0.1:4173/design/#backups) memproses pilihan folder lokal untuk sesi ini. Back up membuat antrean manual. Jadwal, sinkronisasi Telegram, dan akses latar belakang belum aktif.
 - Profil → Drive settings mengatur jumlah transfer paralel, perilaku upload baru, dan tampilan daftar atau grid. Seluruh perubahan hilang saat memuat ulang halaman.

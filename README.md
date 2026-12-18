@@ -25,3 +25,7 @@ The first scan is read-only. Check your files and folders before enabling change
 Download the latest `.dmg` from [Releases](https://github.com/ilhamnadhif/teledrive/releases/latest), quit TeleDrive, and replace the app in **Applications**. Your local session stays in place.
 
 If you use [GitHub CLI](https://cli.github.com/), sign in with `gh auth login` and choose **Profile → Check for updates** in TeleDrive.
+
+## Design
+
+The [interactive prototype](design/) uses sample files. See the [preview instructions](design/README.md) to run it locally.

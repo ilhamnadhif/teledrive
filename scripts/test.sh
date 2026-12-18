@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-for f in app.js drive.js desktop.js login.js tests/fixture.js; do node --check "$f"; done
+for f in design/*.js design/tests/*.js; do node --check "$f"; done
 npm run prepare-ui
 cd src-tauri
 cargo fmt --check
