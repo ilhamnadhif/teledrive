@@ -441,8 +441,22 @@ function reviewDrive(d) {
     [["Choose a different drive", pickDrive]],
   );
 }
+// Message IDs are stable within one channel. Keep the same objects for
+// selections, open previews and edits while replacing their metadata.
+let driveFiles = new Map(),
+  driveGeneration = 0,
+  editRevision = 0;
 function loadDrive(d) {
-  if (activeChat !== d.chat) {
+  const sameDrive = activeChat === d.chat;
+  if (!sameDrive) {
+    driveGeneration++;
+    driveFiles.clear();
+    selected.clear();
+    selecting = false;
+    historyStack = [{ page: "My Drive" }];
+    page = "My Drive";
+    pos = 0;
+    if (viewer.open) viewer.close();
     jobs.length = 0;
     allowWrite = false;
   }
@@ -452,13 +466,34 @@ function loadDrive(d) {
     ...JSON.parse(localStorage.getItem("folders" + d.chat) || "[]"),
   ]);
   for (const f of d.files) if (f.path) names.add(f.path);
+  const ids = new Map(Array.from(names, (name, i) => [name, i]));
+  // Resolve the old indices before replacing the folder array. A removed
+  // folder must never silently point to the next folder at that index.
+  const remap = (p) =>
+    typeof p === "number" ? (ids.get(folders[p]) ?? "My Drive") : p;
+  page = remap(page);
+  for (const state of historyStack) state.page = remap(state.page);
   folders.length = 0;
   for (const name of names) folders.push(name);
-  const ids = new Map(folders.map((n, i) => [n, i]));
+  const nextFiles = new Map();
   files.length = 0;
   for (const f of d.files) {
-    f.folder = ids.get(f.path) ?? null;
-    files.push(f);
+    const entry = driveFiles.get(f.id) || f;
+    if (entry !== f) Object.assign(entry, f);
+    entry.folder = ids.get(f.path) ?? null;
+    nextFiles.set(f.id, entry);
+    files.push(entry);
+  }
+  driveFiles = nextFiles;
+  if (viewer.open && current) {
+    if (!driveFiles.has(current.id)) viewer.close();
+    else {
+      const count = galleryItems.length;
+      galleryItems = galleryItems.filter((item) => driveFiles.has(item.id));
+      galleryIndex = galleryItems.indexOf(current);
+      if (count !== galleryItems.length) refreshFilmstrip();
+      refreshViewerInfo();
+    }
   }
   $("#account strong").textContent = driveTitle;
   $("#account small").textContent = d.locked
@@ -556,6 +591,7 @@ async function installUpdate(next) {
   );
   const progress = $("#sheet form");
   progress.querySelector(".actions").remove();
+  sheet.dataset.installing = "true";
   const keepOpen = (e) => e.preventDefault();
   sheet.addEventListener("cancel", keepOpen);
   try {
@@ -569,6 +605,7 @@ async function installUpdate(next) {
     dialog("Update failed", `<p>${esc(String(error))}</p>`, "Close", () => {});
     $("#sheet .actions button").hidden = true;
   } finally {
+    delete sheet.dataset.installing;
     sheet.removeEventListener("cancel", keepOpen);
   }
 }
@@ -610,15 +647,35 @@ function confirmWrite(fn) {
     },
   );
 }
-async function updateEntry(f, changes) {
+async function updateEntry(f, changes, redraw = true) {
   if (!allowWrite) {
     if (viewer.open) viewer.close();
     confirmWrite(() => updateEntry(f, changes));
     return;
   }
+  if (driveFiles.get(f.id) !== f) throw Error("File no longer available");
   const updated = await invoke("edit", { id: f.id, ...changes });
-  Object.assign(f, updated, { folder: folders.indexOf(updated.path) });
-  render();
+  if (driveFiles.get(f.id) !== f) return;
+  editRevision++;
+  const index = folders.indexOf(updated.path);
+  Object.assign(f, updated, { folder: index < 0 ? null : index });
+  if (current === f && viewer.open) refreshViewerInfo();
+  if (redraw) render();
+}
+async function updateEntries(entries, changes) {
+  const generation = driveGeneration;
+  try {
+    for (const f of entries) {
+      if (generation !== driveGeneration) return;
+      await updateEntry(f, changes, false);
+      selected.delete(f);
+    }
+  } finally {
+    if (generation === driveGeneration) {
+      if (!selected.size) selecting = false;
+      render();
+    }
+  }
 }
 function moveNative(entries) {
   dialog(
@@ -631,10 +688,7 @@ function moveNative(entries) {
       const value = $("#sheet select").value;
       setTimeout(
         () =>
-          confirmWrite(async () => {
-            for (const f of entries) await updateEntry(f, { folder: value });
-            stopSelect();
-          }),
+          confirmWrite(() => updateEntries(entries, { folder: value })),
         0,
       );
     },
@@ -674,12 +728,16 @@ function desktopFileMenu(e, f) {
   ]);
 }
 function desktopFolderMenu(id) {
+  const name = folders[id];
   return [
-    ["folder-open", "Open", () => go(id)],
+    ["folder-open", "Open", () => {
+      const index = folders.indexOf(name);
+      go(index < 0 ? "My Drive" : index);
+    }],
     [
       "upload",
       "Upload here",
-      () => desktopTransfer("upload", { folder: folders[id] }),
+      () => desktopTransfer("upload", { folder: name }),
     ],
   ];
 }
@@ -757,17 +815,15 @@ function desktopAction(act, arg) {
     const j = jobs.find((x) => x.id === +arg);
     const action =
       command[act] ||
-      ((
-        j
-          ? j.state === "Running" || j.state === "Pending"
-          : jobs.some((x) => x.state === "Running")
-      )
-        ? "pause"
-        : "resume");
+      ((j ? canPause(j) : jobs.some(canPause)) ? "pause" : "resume");
     const run = () =>
       invoke("control", { action, id: Number(arg) || 0 }).then(refreshJobs);
-    if (["retry", "resume"].includes(action) && (!j || uploaded(j)))
-      confirmWrite(run);
+    const needsWrite = (j ? [j] : jobs).some(
+      (job) => uploaded(job) &&
+        ((action === "retry" && job.state === "Failed") ||
+         (action === "resume" && job.state === "Paused")),
+    );
+    if (needsWrite) confirmWrite(run);
     else guard(run)();
     return true;
   }
@@ -789,15 +845,11 @@ function desktopAction(act, arg) {
   if (["trash", "star", "move"].includes(act)) {
     const entries = [...selected];
     if (act === "move") moveNative(entries);
-    else
-      confirmWrite(async () => {
-        for (const f of entries)
-          await updateEntry(
-            f,
-            act === "star" ? { fv: true } : { trash: page !== "Trash" },
-          );
-        stopSelect();
-      });
+    else {
+      const changes =
+        act === "star" ? { fv: true } : { trash: page !== "Trash" };
+      confirmWrite(() => updateEntries(entries, changes));
+    }
     return true;
   }
   return false;
@@ -824,16 +876,27 @@ function desktopTransfer(op, p = {}) {
   if (op === "download") guard(run)();
   else confirmWrite(run);
 }
-async function refreshJobs() {
+// Polling, queue actions and scheduled backups can all request a refresh.
+// Apply them in order and only acknowledge a completed upload once its
+// library snapshot has loaded successfully.
+let pendingRefresh = Promise.resolve();
+function refreshJobs() {
+  const generation = driveGeneration;
+  const refresh = pendingRefresh.then(() => {
+    if (generation === driveGeneration) return readJobs(generation);
+  });
+  pendingRefresh = refresh.catch(() => {});
+  return refresh;
+}
+async function readJobs(generation) {
   if (!activeChat) return;
   const chat = activeChat,
     rows = await invoke("jobs");
-  if (chat !== activeChat) return;
+  if (generation !== driveGeneration) return;
   const prev = new Map(jobs.map((j) => [j.id, j]));
   let changed = jobs.length !== rows.length,
     completed = false;
   const t = performance.now();
-  jobs.length = 0;
   for (const j of rows) {
     const before = prev.get(j.id);
     if (before?.state !== j.state || before?.action !== j.action)
@@ -848,11 +911,27 @@ async function refreshJobs() {
             ((j.done - before.done) * j.file.size * 1000) / (t - before.t),
           )
         : 0;
-    jobs.push(j);
   }
-  if (completed) loadDrive(await invoke("library"));
-  if (changed || completed) render();
-  else progress();
+  if (completed) {
+    // An edit may finish while the native bridge is returning a large index.
+    // Never let an older snapshot undo the acknowledged edit.
+    let data, revision;
+    do {
+      revision = editRevision;
+      data = await invoke("library");
+      if (generation !== driveGeneration || data.chat !== chat) return;
+    } while (revision !== editRevision);
+    loadDrive(data);
+  }
+  jobs.length = 0;
+  for (const row of rows) jobs.push(row);
+  if (completed || (changed && (page === "Transfers" || page === "Storage")))
+    render();
+  else if (changed) {
+    summary();
+    draw($("#strip"));
+    draw($("#storage"));
+  } else progress();
 }
 function windowButton() {
   if (!window.__TAURI__?.window) return "";

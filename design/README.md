@@ -32,3 +32,7 @@ Foto contoh dari Unsplash tercantum di [photos.txt](assets/photos.txt). IMG_4821
 - [Storage](http://127.0.0.1:4173/design/#storage) menjumlahkan ukuran file contoh dan file lokal yang selesai masuk ke drive, termasuk sampah. Diagram menunjukkan proporsi menurut kategori, bukan persentase kuota. Cache dan ruang kosong Mac memakai nilai contoh.
 - [Backups](http://127.0.0.1:4173/design/#backups) memproses pilihan folder lokal untuk sesi ini. Back up membuat antrean manual. Jadwal, sinkronisasi Telegram, dan akses latar belakang belum aktif.
 - Profil → Drive settings mengatur jumlah transfer paralel, perilaku upload baru, dan tampilan daftar atau grid. Seluruh perubahan hilang saat memuat ulang halaman.
+
+## Uji pembaruan daftar dan transfer
+
+Di halaman `qa.html`, jalankan `await checkRefresh()` untuk menguji galeri, pilihan file, riwayat folder, dan perubahan yang tiba bersamaan. Jalankan `await checkTransferControls()` untuk memeriksa jeda, lanjutkan, dan dialog pembaruan. Kedua pengujian memakai data simulasi lokal tanpa menulis ke Telegram atau memasang aplikasi.

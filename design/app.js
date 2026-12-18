@@ -350,13 +350,15 @@ function renderContents() {
       (filter === "All types" || types[f.type] === filter) &&
       f.name.toLowerCase().includes(term),
   );
-  visible.sort((a, b) =>
-    order === "Name"
-      ? a.name.localeCompare(b.name)
-      : order === "Size"
-        ? b.size - a.size
-        : b.added - a.added || a.id - b.id,
-  );
+  visible.sort((a, b) => {
+    const difference =
+      order === "Name"
+        ? a.name.localeCompare(b.name)
+        : order === "Size"
+          ? b.size - a.size
+          : b.added - a.added;
+    return difference || a.id - b.id;
+  });
   if (page === "Recents")
     visible = visible.filter((f) => Date.now() - f.added < 7 * 86400000);
   if (selected.size) {
@@ -645,15 +647,24 @@ function step(by) {
 }
 let previewOrigin,
   refreshPreview = false;
+function refreshViewerInfo() {
+  const f = current;
+  $("#viewer .row strong").textContent = f.name;
+  $("#viewer .row strong").title = f.name;
+  $("#mark svg").style.fill = f.fav ? "#ffce43" : "none";
+  $("#mark").setAttribute("aria-pressed", String(!!f.fav));
+  for (const button of viewer.querySelectorAll(".stage > button"))
+    button.disabled = galleryItems.length < 2;
+  $("#viewer footer").textContent =
+    `${galleryIndex + 1} / ${galleryItems.length}  ·  ${f.name.split(".").pop().toUpperCase()}  ·  ${bytes(f.size)}  ·  ${date(f.added)}`;
+}
 async function preview(f) {
   if (!f) return;
   if (!viewer.open) previewOrigin = f;
   disposePreview();
-  if (
-    !viewer.open ||
-    !galleryItems.includes(f) ||
-    (f.type === 0 && current?.type !== 0)
-  ) {
+  // Pick the navigation order once when opening the viewer. A photo reached
+  // from a video stays in the same sequence so Previous reverses Next.
+  if (!viewer.open || !galleryItems.includes(f)) {
     galleryItems =
       f.type === 0
         ? visible.filter((item) => item.type === 0)
@@ -663,13 +674,12 @@ async function preview(f) {
   current = f;
   galleryIndex = galleryItems.indexOf(f);
   viewer.classList.toggle("gallery", f.type === 0);
-  const single = galleryItems.length === 1 ? "disabled" : "";
-  viewer.innerHTML = `<div class="row" data-tauri-drag-region="deep"><button id="closeViewer" title="Close (Esc)" aria-label="Close">${icon("x")}</button><strong title="${esc(f.name)}">${esc(f.name)}</strong>
+  viewer.innerHTML = `<div class="row" data-tauri-drag-region="deep"><button id="closeViewer" title="Close (Esc)" aria-label="Close">${icon("x")}</button><strong></strong>
  ${native ? '<button id="quickLook" title="Quick Look · temporary full file">' + icon("external-link") + "</button>" : ""}
  <button id="mark" title="Favorite">${icon("star")}</button><button id="save" title="Download">${icon("download")}</button></div>
- <div class="stage"><button title="Previous" ${single}>${icon("chevron-left")}</button><div class="canvas">Loading…</div><button title="Next" ${single}>${icon("chevron-right")}</button></div>
+ <div class="stage"><button title="Previous">${icon("chevron-left")}</button><div class="canvas">Loading…</div><button title="Next">${icon("chevron-right")}</button></div>
  ${f.type === 0 ? galleryControls() : ""}
- <footer>${galleryIndex + 1} / ${galleryItems.length} &nbsp; · &nbsp; ${esc(f.name.split(".").pop().toUpperCase())} &nbsp; · &nbsp; ${bytes(f.size)} &nbsp; · &nbsp; ${date(f.added)}</footer>`;
+ <footer></footer>`;
   if (f.type === 0) setupGallery();
   draw(viewer);
   if (!viewer.open) viewer.showModal();
@@ -679,17 +689,23 @@ async function preview(f) {
   $(".stage > button:last-child").onclick = () => step(1);
   $("#save").onclick = () => download(f);
   if (native) $("#quickLook").onclick = () => quickLook(f, false);
-  const star = $("#mark svg");
-  const mark = () => (star.style.fill = f.fav ? "#ffce43" : "none");
-  mark();
-  $("#mark").onclick = () => {
+  refreshViewerInfo();
+  $("#mark").onclick = async (event) => {
     if (native) {
-      updateEntry(f, { fv: !f.fav }).then(mark).catch(reportError);
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        await updateEntry(f, { fv: !f.fav });
+      } catch (error) {
+        reportError(error);
+      } finally {
+        button.disabled = false;
+      }
       return;
     }
     f.fav = !f.fav;
     refreshPreview = true;
-    mark();
+    refreshViewerInfo();
   };
   const el = $(".canvas");
   function fallback() {
@@ -773,7 +789,7 @@ viewer.onclose = () => {
 };
 for (const d of [sheet, viewer])
   d.onclick = (e) => {
-    if (e.target === d) d.close();
+    if (e.target === d && !d.dataset.installing) d.close();
   };
 document.addEventListener("keydown", (e) => {
   if (sheet.open || $("#login")?.open) return;

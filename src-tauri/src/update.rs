@@ -8,25 +8,47 @@ pub fn pending() -> Option<String> {
     INSTALLED.try_lock().ok().and_then(|v| v.clone())
 }
 const REPO: &str = "ilhamnadhif/teledrive";
-fn gh(args: &[&str]) -> Result<Vec<u8>> {
-    let path = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"]
-        .into_iter()
-        .find(|v| Path::new(v).exists())
-        .context("Install GitHub CLI and run gh auth login to access private releases.")?;
-    let out = Command::new(path)
-        .args(args)
-        .env("GH_PROMPT_DISABLED", "1")
-        .env("GH_HOST", "github.com")
-        .output()?;
-    ensure!(out.status.success(),"GitHub request failed. Check your connection, gh auth status and access to the private repository.");
+// Public releases must work on a fresh Mac without GitHub CLI or an account.
+fn github(url: &str, destination: Option<&Path>) -> Result<Vec<u8>> {
+    let mut curl = Command::new("/usr/bin/curl");
+    curl.args([
+        "-q",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        if destination.is_some() { "300" } else { "30" },
+        "--retry",
+        "1",
+        "--user-agent",
+        concat!("TeleDrive/", env!("CARGO_PKG_VERSION")),
+    ]);
+    if let Some(path) = destination {
+        curl.arg("--output").arg(path);
+    }
+    let out = curl.arg(url).output()?;
+    ensure!(
+        out.status.success(),
+        "Could not fetch the GitHub release. Check your connection and try again. {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
     Ok(out.stdout)
 }
 pub fn check() -> Result<Value> {
-    let releases: Value = serde_json::from_slice(&gh(&[
-        "api",
-        &format!("repos/{REPO}/releases?per_page=50"),
-    ])?)?;
-    let now = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let releases: Value = serde_json::from_slice(&github(
+        &format!("https://api.github.com/repos/{REPO}/releases?per_page=50"),
+        None,
+    )?)?;
+    available(&releases, Version::parse(env!("CARGO_PKG_VERSION"))?)
+}
+fn available(releases: &Value, now: Version) -> Result<Value> {
     let next = releases
         .as_array()
         .context("Invalid release response")?
@@ -62,22 +84,19 @@ pub fn install(version: &str) -> Result<()> {
         .prefix(".teledrive-update-")
         .tempdir_in(app.parent().unwrap())?;
     let tmp = folder.path();
-    let name = "TeleDrive.app.tar.gz";
-    gh(&[
-        "release",
-        "download",
-        &format!("v{version}"),
-        "-R",
-        REPO,
-        "-p",
-        name,
-        "-p",
-        "TeleDrive.app.tar.gz.sig",
-        "-D",
-        tmp.to_str().context("Invalid path")?,
-    ])?;
+    download_package(tmp, version)?;
     apply_package(app, tmp, version)?;
     *installed = Some(version.to_owned());
+    Ok(())
+}
+fn download_package(tmp: &Path, version: &str) -> Result<()> {
+    let version = Version::parse(version)?;
+    for name in ["TeleDrive.app.tar.gz.sig", "TeleDrive.app.tar.gz"] {
+        github(
+            &format!("https://github.com/{REPO}/releases/download/v{version}/{name}"),
+            Some(&tmp.join(name)),
+        )?;
+    }
     Ok(())
 }
 fn apply_package(app: &Path, tmp: &Path, version: &str) -> Result<()> {
@@ -188,6 +207,34 @@ mod tests {
         fs::create_dir(&old).unwrap();
         migrate_legacy_backups(&app);
         assert!(old.is_dir());
+    }
+    #[test]
+    fn stable_updates_only() {
+        let releases = json!([
+            {"tag_name":"v0.1.10","draft":false,"prerelease":false},
+            {"tag_name":"v1.0.0","draft":true,"prerelease":false},
+            {"tag_name":"v0.2.0","draft":false,"prerelease":true},
+            {"tag_name":"v2.0.0-beta","draft":false,"prerelease":false},
+            {"tag_name":"v0.1.9","draft":false,"prerelease":false}
+        ]);
+        assert_eq!(
+            available(&releases, Version::new(0, 1, 8)).unwrap()["next"],
+            "0.1.10"
+        );
+        assert!(available(&releases, Version::new(0, 1, 10)).unwrap()["next"].is_null());
+        assert!(available(&Value::Null, Version::new(0, 1, 8)).is_err());
+    }
+    #[test]
+    #[ignore = "requires GitHub release assets"]
+    fn public_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let version = std::env::var("TELEDRIVE_RELEASE_VERSION")
+            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_owned());
+        download_package(tmp.path(), &version).unwrap();
+        let app = tmp.path().join("Installed.app");
+        fs::create_dir(&app).unwrap();
+        apply_package(&app, tmp.path(), &version).unwrap();
+        validate_bundle(&app, &version).unwrap();
     }
     #[test]
     fn reject_forgery() {

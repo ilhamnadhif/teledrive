@@ -237,7 +237,11 @@ impl Core {
                 *self.drive.write().unwrap() = d;
                 Ok(ui)
             }
-            "library" => Ok(self.drive.read().unwrap().ui()),
+            "library" => {
+                let d = self.drive.read().unwrap();
+                ensure!(chat != 0 && d.chat == chat, "Drive changed");
+                Ok(d.ui())
+            }
             "edit" => self.edit(chat, &p),
             "stats" => Ok(json!({
                 "cache": self.cache.lock().unwrap().size(),

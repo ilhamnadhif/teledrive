@@ -46,10 +46,12 @@ function galleryControls() {
     ${galleryButton("expandPhoto", "expand", "Full screen (F)")}
   </div><div class="filmstrip" role="group" aria-label="Nearby photos"></div>`;
 }
-function setupGallery() {
+function refreshFilmstrip() {
   const strip = $(".filmstrip");
-  if (galleryItems.length < 2) strip.hidden = true;
-  else {
+  if (!strip) return;
+  strip.replaceChildren();
+  strip.hidden = galleryItems.length < 2;
+  if (!strip.hidden) {
     for (const photo of photoStrip(galleryItems, galleryIndex)) {
       const button = document.createElement("button");
       button.title = photo.name;
@@ -71,6 +73,9 @@ function setupGallery() {
       strip.append(button);
     }
   }
+}
+function setupGallery() {
+  refreshFilmstrip();
   $("#expandPhoto").onclick = toggleGalleryFullscreen;
   for (const button of viewer.querySelectorAll(
     ".photoTools button:not(#expandPhoto)",

@@ -12,6 +12,8 @@ let selecting = false,
   sequence = 0;
 const sum = (arr) => arr.reduce((n, f) => n + (f.size || 0), 0);
 const active = (j) => ["Running", "Pending", "Paused"].includes(j.state);
+const canPause = (j) =>
+  j.state === "Running" || (native && j.state === "Pending");
 const uploaded = (j) => j.kind === "Upload";
 const left = (j) => (j.file.size || 0) * (1 - j.done);
 const speed = (j) =>
@@ -63,7 +65,7 @@ function summary() {
   const total = sum(files),
     segments = split();
   $("#storage").innerHTML =
-    `<span class="between"><span>${icon("cloud")} Storage</span>${icon("chevron-right")}</span><span class="meter">${segments.map((s) => `<i style="background:${s.color};width:${(s.size / total) * 100}%"></i>`).join("")}</span><small><b>${bytes(total)}</b> · ${files.length} files</small>`;
+    `<span class="between"><span>${icon("cloud")} Storage</span>${icon("chevron-right")}</span><span class="meter">${segments.map((s) => `<i style="background:${s.color};width:${(s.size / (total || 1)) * 100}%"></i>`).join("")}</span><small><b>${bytes(total)}</b> · ${files.length} files</small>`;
   $("#storage").classList.toggle("active", page === "Storage");
   const waiting = jobs.filter(active),
     up = waiting.filter(uploaded),
@@ -74,7 +76,7 @@ function summary() {
     nav.insertAdjacentHTML("beforeend", `<b>${waiting.length + failed}</b>`);
   const strip = $("#strip");
   strip.hidden = page === "Transfers";
-  const running = waiting.some((j) => j.state === "Running");
+  const running = waiting.some(canPause);
   strip.innerHTML = `<button data-do="${up.length ? "pending" : "transfers"}" class="openJobs"><span class="status">${icon(waiting.length ? "cloud-upload" : "cloud")}</span><span><strong>${up.length ? up.length + " " + (running ? "uploads in queue" : "uploads pending") : waiting.length ? waiting.length + " downloads" : "Transfers"}</strong><small id="progressLabel"></small></span></button><div class="meter" id="totalProgress"><i></i></div>${failed ? btn(failed + " failed", "circle-alert", "failed", "warn") : ""}${waiting.length ? action(running ? "Pause all" : "Resume all", running ? "pause" : "play", "toggleAll") : ""}${action("Open transfers", "chevron-right", "transfers")}`;
   $("#totalProgress").hidden = !waiting.length;
   progress();
@@ -148,7 +150,7 @@ function transferPage(term) {
   const uploadCount = jobs.filter((j) => active(j) && uploaded(j)).length,
     downloadCount = jobs.filter((j) => active(j) && !uploaded(j)).length;
   const count = jobs.filter(active).length,
-    running = jobs.some((j) => j.state === "Running");
+    running = jobs.some(canPause);
   const tabs = {
     All: () => true,
     Pending: (j) => active(j) && uploaded(j),
@@ -173,7 +175,7 @@ function transferPage(term) {
  <button data-do="inspect:${j.id}" class="tile" title="Transfer details">${thumb(f)}<span>${icon(uploaded(j) ? "arrow-up" : "arrow-down")}</span></button>
  <div class="grow"><strong>${esc(f.name)}</strong><small>${bytes(f.size)} · ${uploaded(j) ? "To " + esc(path(f)) : "To Downloads"}</small></div>
  <div class="process">${active(j) && state !== "Pending" ? '<div class="meter"><i></i></div>' : ""}<small class="note"></small></div>
- <div class="controls">${active(j) ? action(state === "Running" ? "Pause" : state === "Paused" ? "Resume" : "Start now", state === "Running" ? "pause" : "play", "toggle:" + j.id) : state === "Failed" ? action("Retry", "rotate-cw", "retry:" + j.id) : action("File details", "info", "inspect:" + j.id)}${state !== "Completed" ? action("Cancel transfer", "x", "cancel:" + j.id) : action("Remove from history", "x", "remove:" + j.id)}</div></div>`;
+ <div class="controls">${active(j) ? action(canPause(j) ? "Pause" : state === "Paused" ? "Resume" : "Start now", canPause(j) ? "pause" : "play", "toggle:" + j.id) : state === "Failed" ? action("Retry", "rotate-cw", "retry:" + j.id) : action("File details", "info", "inspect:" + j.id)}${state !== "Completed" ? action("Cancel transfer", "x", "cancel:" + j.id) : action("Remove from history", "x", "remove:" + j.id)}</div></div>`;
    })
    .join("")}</div></section>`;
     })
@@ -195,7 +197,7 @@ function storagePage() {
   const ring = segments
     .map((s) => {
       const a = start;
-      start += (s.size / total) * 100;
+      start += (s.size / (total || 1)) * 100;
       return s.color + " " + a + "% " + start + "%";
     })
     .join(",");
@@ -287,6 +289,7 @@ function details(f, j) {
     toast(j?.error || "Upload in progress");
     return;
   }
+  if (native) f = driveFiles.get(f.id) || f;
   const entries = [
     ["Location", path(f)],
     ["Category", types[f.type]],

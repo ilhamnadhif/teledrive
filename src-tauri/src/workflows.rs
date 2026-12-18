@@ -227,6 +227,11 @@ fn reject_app_directory_and_wrong_drive() {
     c.dropped.lock().unwrap().push(tmp.path().into());
     assert!(c.api("drop", json!({"chat":-100})).is_err());
     assert!(c.api("jobs", json!({"chat":-200})).is_err());
+    assert!(c.api("library", json!({"chat":-200})).is_err());
+    assert_eq!(
+        c.api("library", json!({"chat":-100})).unwrap()["chat"],
+        -100
+    );
 }
 #[test]
 #[ignore]
