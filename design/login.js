@@ -97,7 +97,7 @@ function showApiGuide() {
  <div class="guideNote">${icon("shield-check")}${copy.security}</div></div>
  <div class="guideBottom"><small role="alert"></small><button class="dismiss">${copy.done}</button>
  ${native ? `<button class="primary">${copy.open}${icon("external-link")}</button>` : `<a class="primary" href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">${copy.open}${icon("external-link")}</a>`}</div>`;
-    lucide.createIcons({ root: guide });
+    draw(guide);
     const select = guide.querySelector("select");
     select.value = lang;
     select.onchange = () => {

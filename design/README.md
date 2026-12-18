@@ -6,6 +6,10 @@ Klik kartu file untuk membuka pratinjau. Gunakan panah kiri dan kanan untuk berp
 
 HEIC didekode di browser untuk pratinjau. Download tetap menggunakan file sumber. Video, audio dan PDF bergantung pada kemampuan browser. Format tanpa penampil mendapat keterangan dan opsi unduh. Contoh MP4 berupa klip gerakan kamera dari foto. Gelombang audio bersifat ilustratif.
 
+## Uji posisi scroll
+
+Setelah menjalankan `npm ci` dan `npm run prepare-ui`, buka [halaman uji](http://127.0.0.1:4173/design/qa.html) dari server lokal di atas. Jalankan `await checkPagination()` di konsol halaman. Pengujian menggunakan data contoh untuk memeriksa posisi scroll, pemilihan file, pencarian, navigasi folder, dan galeri.
+
 ## Catatan kompatibilitas untuk tahap Rust
 
 Acuan [Mahmud0808/TeleDrive, revisi 5126d7d](https://github.com/Mahmud0808/TeleDrive/tree/5126d7d). Belum ada pengujian dengan channel pengguna. Versi yang digunakan saat mengunggah perlu dicocokkan dengan contoh data lama.

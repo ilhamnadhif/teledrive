@@ -85,7 +85,7 @@ function refreshExpandButton() {
   button.title = expanded ? "Exit full screen (F)" : "Full screen (F)";
   button.setAttribute("aria-label", button.title);
   button.innerHTML = icon(expanded ? "shrink" : "expand");
-  lucide.createIcons({ root: button });
+  draw(button);
 }
 async function toggleGalleryFullscreen() {
   const expand = viewer.classList.toggle("expanded");

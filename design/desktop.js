@@ -472,7 +472,7 @@ function loadDrive(d) {
 async function openDrive() {
   localStorage.setItem("channel", activeChat);
   localStorage.setItem("driveTitle", driveTitle);
-  historyStack = ["My Drive"];
+  historyStack = [{ page: "My Drive" }];
   pos = 0;
   go("My Drive", false);
   login.close();
@@ -877,7 +877,7 @@ async function refreshWindowButtons() {
     button.title = button.dataset.mode = label;
     button.setAttribute("aria-label", label);
     button.innerHTML = icon(maximized ? "minimize-2" : "maximize-2");
-    lucide.createIcons({ root: button });
+    draw(button);
   });
 }
 function attachWindowButton(parent) {

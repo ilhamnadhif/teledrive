@@ -1,5 +1,6 @@
 const native = !!window.__TAURI__;
-let showLimit = 100;
+const pageSize = 100;
+let limits = { files: pageSize, folders: pageSize };
 const $ = (s) => document.querySelector(s),
   icon = (n) => `<i data-lucide="${n}"></i>`;
 const esc = (s) =>
@@ -8,7 +9,27 @@ const esc = (s) =>
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
-const draw = () => lucide.createIcons();
+// Only replace new placeholders. The bundled Lucide createIcons scans the
+// entire document and would also replace every icon on existing cards.
+const iconTemplates = new Map();
+function draw(root = document) {
+  for (const slot of root.querySelectorAll("i[data-lucide]")) {
+    const name = slot.dataset.lucide;
+    if (!iconTemplates.has(name)) {
+      const key = name
+        .split("-")
+        .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+        .join("");
+      const definition = lucide.icons[key];
+      if (!definition) continue;
+      const svg = lucide.createElement(definition);
+      svg.classList.add("lucide", "lucide-" + name);
+      svg.dataset.lucide = name;
+      iconTemplates.set(name, svg);
+    }
+    slot.replaceWith(iconTemplates.get(name).cloneNode(true));
+  }
+}
 const groups = {
   Library: {
     "My Drive": "hard-drive",
@@ -77,9 +98,9 @@ const query = $("#query"),
   sheet = $("#sheet"),
   viewer = $("#viewer"),
   menu = $("#menu");
-let historyStack = ["My Drive"],
+let historyStack = [{ page: "My Drive" }],
   pos = 0,
-  page = historyStack[0],
+  page = historyStack[0].page,
   order = "Date added",
   filter = "All types",
   list = false,
@@ -108,23 +129,50 @@ function toast(msg) {
   $("#toast").hidden = false;
   timer = setTimeout(() => ($("#toast").hidden = true), 3000);
 }
+function rememberView() {
+  historyStack[pos] = {
+    page,
+    limits: { ...limits },
+    top: $("#scroll").scrollTop,
+    search: query.value,
+    filter,
+    order,
+    list,
+    collapsed: $("#folders").classList.contains("closed"),
+  };
+}
 function go(next, push = true) {
   if (push) {
+    rememberView();
     historyStack.splice(++pos);
-    historyStack.push(next);
+    historyStack.push({ page: next });
   }
+  clearTimeout(searchTimer);
+  const saved = historyStack[pos];
   selecting = false;
   selected.clear();
   page = next;
-  showLimit = 100;
-  query.value = "";
-  filter = "All types";
-  $("#scroll").scrollTop = 0;
+  limits = saved.limits
+    ? { ...saved.limits }
+    : { files: pageSize, folders: pageSize };
+  query.value = saved.search || "";
+  filter = saved.filter || "All types";
+  order = saved.order ?? order;
+  list = saved.list ?? list;
+  if (saved.collapsed !== undefined)
+    $("#folders").classList.toggle("closed", saved.collapsed);
   document.body.classList.remove("open");
   render();
+  $("#scroll").scrollTop = saved.top || 0;
 }
-$("#back").onclick = () => go(historyStack[--pos], false);
-$("#forward").onclick = () => go(historyStack[++pos], false);
+function followHistory(delta) {
+  if (!historyStack[pos + delta]) return;
+  rememberView();
+  pos += delta;
+  go(historyStack[pos].page, false);
+}
+$("#back").onclick = () => followHistory(-1);
+$("#forward").onclick = () => followHistory(1);
 $("#sidebar").onclick = () => document.body.classList.toggle("open");
 $("nav").innerHTML = Object.entries(groups)
   .map(
@@ -186,7 +234,47 @@ function actionable(el, open, options) {
     }
   };
 }
+// Keep existing rows, loaded thumbnails and handlers when adding a page.
+function renderPages(container, items, key, buttonId, markup, bind) {
+  const scroll = $("#scroll");
+  const button = document.createElement("button");
+  button.id = buttonId;
+  button.className = "link";
+  $("#" + buttonId)?.remove();
+  container.replaceChildren();
+  let shown = 0;
+  function append() {
+    const rows = items.slice(shown, limits[key]);
+    const template = document.createElement("template");
+    template.innerHTML = rows.map(markup).join("");
+    const nodes = Array.from(template.content.children);
+    nodes.forEach((el, i) => bind(el, rows[i]));
+    if (shown) draw(template.content);
+    container.append(template.content);
+    shown += rows.length;
+    if (shown < items.length) {
+      button.textContent =
+        "Show more · " + (items.length - shown) + " remaining";
+      if (!button.isConnected) container.after(button);
+    } else button.remove();
+    return nodes[0];
+  }
+  button.onclick = (event) => {
+    const top = scroll.scrollTop;
+    limits[key] += pageSize;
+    const first = append();
+    if (event.detail === 0) first?.focus({ preventScroll: true });
+    scroll.scrollTop = top;
+  };
+  append();
+}
 function render() {
+  const scroll = $("#scroll");
+  const top = scroll.scrollTop;
+  renderContents();
+  scroll.scrollTop = top;
+}
+function renderContents() {
   const term = query.value.trim().toLowerCase(),
     root = page === "My Drive",
     inside = typeof page === "number";
@@ -213,35 +301,39 @@ function render() {
   for (const f of files)
     if (!f.trash && !f.hidden && !f.archived)
       counts.set(f.folder, (counts.get(f.folder) || 0) + 1);
-  $(".foldergrid").innerHTML = matches
-    .slice(0, showLimit)
-    .map(({ name, id }) => {
+  renderPages(
+    $(".foldergrid"),
+    root ? matches : [],
+    "folders",
+    "moreFolders",
+    ({ name, id }) => {
       const n = counts.get(id) || 0;
       return `<div class="folder" tabindex="0" role="button" title="${esc(name)}">${folderIcon(id)}<div><strong>${esc(name)}</strong><small>${n} ${n === 1 ? "file" : "files"}</small></div>${more}</div>`;
-    })
-    .join("");
-  document.querySelectorAll(".folder").forEach((el, i) => {
-    const { id, name } = matches[i];
-    actionable(
-      el,
-      () => go(id),
-      (e) =>
-        popup(
-          e,
-          native
-            ? desktopFolderMenu(id)
-            : [
-                ["folder-open", "Open", () => go(id)],
-                [
-                  "pencil",
-                  "Rename",
-                  () =>
-                    nameBox("Rename folder", name, (v) => renameFolder(v, id)),
+    },
+    (el, { id, name }) => {
+      actionable(
+        el,
+        () => go(id),
+        (e) =>
+          popup(
+            e,
+            native
+              ? desktopFolderMenu(id)
+              : [
+                  ["folder-open", "Open", () => go(id)],
+                  [
+                    "pencil",
+                    "Rename",
+                    () =>
+                      nameBox("Rename folder", name, (v) =>
+                        renameFolder(v, id),
+                      ),
+                  ],
                 ],
-              ],
-        ),
-    );
-  });
+          ),
+      );
+    },
+  );
   visible = files.filter(
     (f) =>
       (page === "Trash"
@@ -278,47 +370,31 @@ function render() {
   $("#grid").classList.toggle("active", !list);
   $("#list").classList.toggle("active", list);
   $("#files").classList.toggle("list", list);
-  $("#files").innerHTML =
-    visible
-      .slice(0, showLimit)
-      .map(
-        (
-          f,
-        ) => `<div class="file" tabindex="0" role="button" title="${esc(f.name)}">
+  renderPages(
+    $("#files"),
+    visible,
+    "files",
+    "moreFiles",
+    (f) => `<div class="file" tabindex="0" role="button" title="${esc(f.name)}">
  <div class="thumb">${thumb(f)}${f.length ? `<span class="duration">${icon("play")}${f.length}</span>` : ""}${f.fav ? `<span class="fav">${icon("star")}</span>` : ""}</div>
  <div class="info" style="--ink:${ink[f.type]}">${icon(groups.Categories[types[f.type]])}<div class="label"><span>${esc(f.name)}</span><small class="meta">${bytes(f.size)} &nbsp;·&nbsp; ${date(f.added)}</small></div>${more}</div></div>`,
-      )
-      .join("") ||
-    `<div class="empty">No files ${term ? "found" : "here"}${filter !== "All types" ? '<br><button id="clear">Clear filter</button>' : ""}</div>`;
+    (el, f) => {
+      actionable(
+        el,
+        () => (selecting ? toggleFile(f) : preview(f)),
+        (e) => fileMenu(e, f),
+      );
+      if (selecting) markSelected(el, f);
+    },
+  );
+  if (!visible.length)
+    $("#files").innerHTML =
+      `<div class="empty">No files ${term ? "found" : "here"}${filter !== "All types" ? '<br><button id="clear">Clear filter</button>' : ""}</div>`;
   if ($("#clear"))
     $("#clear").onclick = () => {
       filter = "All types";
       render();
     };
-  document.querySelectorAll(".file").forEach((el, i) => {
-    const f = visible[i];
-    actionable(
-      el,
-      () => (selecting ? toggleFile(f) : preview(f)),
-      (e) => fileMenu(e, f),
-    );
-  });
-  $("#moreFiles")?.remove();
-  $("#moreFolders")?.remove();
-  for (const [n, target, id] of [
-    [visible.length, "#files", "moreFiles"],
-    [root ? matches.length : 0, ".foldergrid", "moreFolders"],
-  ])
-    if (n > showLimit) {
-      $(target).insertAdjacentHTML(
-        "afterend",
-        `<button id="${id}" class="link">Show more · ${n - showLimit} remaining</button>`,
-      );
-      $("#" + id).onclick = () => {
-        showLimit += 100;
-        render();
-      };
-    }
   renderSelection();
   draw();
 }
@@ -382,22 +458,40 @@ $("#filter").onclick = (e) =>
       n,
       () => {
         filter = n;
+        limits.files = pageSize;
+        $("#scroll").scrollTop = 0;
         render();
       },
     ]),
   );
-$("#grid").onclick = () => {
-  list = false;
-  render();
-};
-$("#list").onclick = () => {
-  list = true;
-  render();
-};
+function switchLayout(toList) {
+  if (list === toList) return;
+  const scroll = $("#scroll"),
+    grid = $("#files");
+  const top = scroll.getBoundingClientRect().top;
+  const anchor =
+    grid.getBoundingClientRect().top < top
+      ? Array.from(grid.children).find(
+          (el) => el.getBoundingClientRect().bottom > top,
+        )
+      : null;
+  const offset = anchor?.getBoundingClientRect().top - top;
+  list = toList;
+  grid.classList.toggle("list", list);
+  $("#grid").classList.toggle("active", !list);
+  $("#list").classList.toggle("active", list);
+  if (anchor) {
+    const rect = anchor.getBoundingClientRect();
+    scroll.scrollTop += rect.top - top - Math.max(offset, -rect.height / 2);
+  }
+}
+$("#grid").onclick = () => switchLayout(false);
+$("#list").onclick = () => switchLayout(true);
 $("#fold").onclick = () => $("#folders").classList.toggle("closed");
 let searchTimer;
 query.oninput = () => {
-  showLimit = 100;
+  limits = { files: pageSize, folders: pageSize };
+  $("#scroll").scrollTop = 0;
   clearTimeout(searchTimer);
   searchTimer = setTimeout(render, 85);
 };
@@ -549,8 +643,11 @@ function step(by) {
   const count = galleryItems.length;
   if (count > 1) preview(galleryItems[(galleryIndex + by + count) % count]);
 }
+let previewOrigin,
+  refreshPreview = false;
 async function preview(f) {
   if (!f) return;
+  if (!viewer.open) previewOrigin = f;
   disposePreview();
   if (
     !viewer.open ||
@@ -574,7 +671,7 @@ async function preview(f) {
  ${f.type === 0 ? galleryControls() : ""}
  <footer>${galleryIndex + 1} / ${galleryItems.length} &nbsp; · &nbsp; ${esc(f.name.split(".").pop().toUpperCase())} &nbsp; · &nbsp; ${bytes(f.size)} &nbsp; · &nbsp; ${date(f.added)}</footer>`;
   if (f.type === 0) setupGallery();
-  lucide.createIcons({ root: viewer });
+  draw(viewer);
   if (!viewer.open) viewer.showModal();
   $("#closeViewer").onclick = () => viewer.close();
   $("#closeViewer").focus({ preventScroll: true });
@@ -591,6 +688,7 @@ async function preview(f) {
       return;
     }
     f.fav = !f.fav;
+    refreshPreview = true;
     mark();
   };
   const el = $(".canvas");
@@ -664,11 +762,12 @@ viewer.onclose = () => {
   disposePreview();
   galleryItems = [];
   if (viewer.classList.contains("expanded")) toggleGalleryFullscreen();
-  const prev = current;
   current = null;
   viewer.replaceChildren();
-  render();
-  const idx = visible.indexOf(prev);
+  if (refreshPreview) render();
+  refreshPreview = false;
+  const idx = visible.indexOf(previewOrigin);
+  previewOrigin = null;
   if (idx >= 0)
     document.querySelectorAll(".file")[idx]?.focus({ preventScroll: true });
 };

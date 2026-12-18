@@ -345,6 +345,11 @@ function settings() {
   sheet.querySelectorAll("[data-do]").forEach((b) => (b.type = "button"));
   draw();
 }
+function markSelected(el, file) {
+  if (!el.querySelector(".tick"))
+    el.insertAdjacentHTML("afterbegin", '<span class="tick">✓</span>');
+  el.classList.toggle("checked", selected.has(file));
+}
 function renderSelection() {
   $("#select").classList.toggle("on", selecting);
   $("#bulk").hidden = !selecting;
@@ -352,11 +357,9 @@ function renderSelection() {
   const arr = Array.from(selected);
   $("#bulk").innerHTML =
     `${btn("Select all", "", "all", "link")}<strong>${arr.length} · ${bytes(sum(arr))}</strong><span class="grow"></span>${arr.length ? action("Favorite", "star", "star") + action("Move", "folder-input", "move") + action(page === "Trash" ? "Restore" : "Trash", page === "Trash" ? "undo-2" : "trash-2", "trash") : ""}${action("Done", "x", "stop")}`;
-  document.querySelectorAll(".file").forEach((el, i) => {
-    if (!el.querySelector(".tick"))
-      el.insertAdjacentHTML("afterbegin", '<span class="tick">✓</span>');
-    el.classList.toggle("checked", selected.has(visible[i]));
-  });
+  document
+    .querySelectorAll(".file")
+    .forEach((el, i) => markSelected(el, visible[i]));
   draw();
 }
 function toggleFile(f) {
