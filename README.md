@@ -16,7 +16,7 @@ curl -fsSL https://raw.githubusercontent.com/ilhamnadhif/teledrive/main/install.
 
 ### Manual install
 
-1. [Download TeleDrive v0.1.0 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.0/TeleDrive-0.1.0-macOS-arm64.dmg).
+1. [Download TeleDrive v0.1.1 (.dmg)](https://github.com/ilhamnadhif/teledrive/releases/download/v0.1.1/TeleDrive-0.1.1-macOS-arm64.dmg).
 2. Open the `.dmg` and drag **TeleDrive** into **Applications**.
 3. Eject the disk image and open **TeleDrive** from **Applications**.
 
@@ -24,7 +24,7 @@ This build is not notarized by Apple, so macOS may display a warning on first la
 
 ## Connect your drive
 
-1. Get your **API ID** and **API hash** from [Telegram’s API development tools](https://my.telegram.org/apps) and enter them in TeleDrive.
+1. On **Connect Telegram**, click **How do I get my API ID and hash?** for instructions in English or Bahasa Indonesia. Copy both values from [Telegram’s API development tools](https://my.telegram.org/apps) into TeleDrive.
 2. Sign in with your phone number or scan the QR code with Telegram.
 3. Select your existing private channel and click **Scan existing drive**. If your files are encrypted, enter your recovery passphrase when prompted.
 
@@ -32,9 +32,9 @@ The first scan is read-only. Check your files and folders before enabling change
 
 ## Update
 
-Download the latest `.dmg` from [Releases](https://github.com/ilhamnadhif/teledrive/releases/latest), quit TeleDrive, and replace the app in **Applications**. Your local session stays in place.
+With [GitHub CLI](https://cli.github.com/) signed in, click the refresh icon on the setup screen or choose **Profile → Check for updates**. Select **Install update**, then quit and reopen TeleDrive.
 
-If you use [GitHub CLI](https://cli.github.com/), sign in with `gh auth login` and choose **Profile → Check for updates** in TeleDrive.
+To update manually, download the latest `.dmg` from [Releases](https://github.com/ilhamnadhif/teledrive/releases/latest), quit TeleDrive, and replace the existing app in its original folder. The Terminal installer uses `~/Applications`. Your local session stays in place.
 
 ## Design
 

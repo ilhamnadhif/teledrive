@@ -12,6 +12,124 @@ const flow = [
   "Choose a drive",
   "Review files",
 ];
+// Shared by the desktop form and the browser walkthrough. The guide never reads form values.
+function apiGuideButton() {
+  return `<button type="button" class="guideLink" aria-haspopup="dialog">${icon("circle-help")}How do I get my API ID and hash?${icon("chevron-right")}</button>`;
+}
+const guideCopy = {
+  en: {
+    title: "Get your Telegram API keys",
+    close: "Close guide",
+    done: "Back to setup",
+    open: "Open my.telegram.org",
+    steps: [
+      [
+        "Sign in to Telegram",
+        "Open <b>my.telegram.org</b>. Enter your phone number with the country code, then enter the confirmation code sent to your Telegram app.",
+      ],
+      [
+        "Find your application",
+        "Choose <b>API development tools</b>. If you already see <b>App configuration</b>, skip to step 4. Each phone number can have one API ID.",
+      ],
+      [
+        "Create an application",
+        "If Telegram shows a form, use your own details. Here’s an example for a Mac.",
+      ],
+      [
+        "Copy both values",
+        "In TeleDrive, paste <b>App api_id</b> into <b>API ID</b> and <b>App api_hash</b> into <b>API hash</b>. You’ll find both under <b>App configuration</b>. Select <b>Continue</b>, then sign in by QR or phone.",
+      ],
+    ],
+    url: "Leave blank if optional",
+    description: "Personal file manager for macOS",
+    create:
+      "Choose <b>Create application</b>. If a short name is taken, try another combination of letters and numbers.",
+    security:
+      "Keep your API hash private. Enter the confirmation code only on Telegram’s site during this step.",
+    error: "Open https://my.telegram.org/apps in your browser to continue.",
+  },
+  id: {
+    title: "Cara mendapatkan kunci API Telegram",
+    close: "Tutup panduan",
+    done: "Kembali ke formulir",
+    open: "Buka my.telegram.org",
+    steps: [
+      [
+        "Masuk ke Telegram",
+        "Buka <b>my.telegram.org</b>. Masukkan nomor ponsel beserta kode negara, misalnya +62. Masukkan kode konfirmasi yang dikirim ke aplikasi Telegram.",
+      ],
+      [
+        "Cari aplikasi Anda",
+        "Pilih <b>API development tools</b>. Jika <b>App configuration</b> sudah tampil, langsung ke langkah 4. Setiap nomor hanya bisa memiliki satu API ID.",
+      ],
+      [
+        "Buat aplikasi",
+        "Jika muncul formulir, isi dengan data Anda. Berikut contoh untuk Mac.",
+      ],
+      [
+        "Salin kedua nilai",
+        "Di <b>App configuration</b>, salin <b>App api_id</b> ke kolom <b>API ID</b> dan <b>App api_hash</b> ke kolom <b>API hash</b> di TeleDrive. Klik <b>Continue</b>, lalu masuk lewat QR atau nomor ponsel.",
+      ],
+    ],
+    url: "Kosongkan jika opsional",
+    description: "Pengelola file pribadi untuk macOS",
+    create:
+      "Klik <b>Create application</b>. Jika nama singkat sudah dipakai, coba kombinasi huruf dan angka lain.",
+    security:
+      "Rahasiakan API hash Anda. Pada tahap ini, masukkan kode konfirmasi hanya di situs Telegram.",
+    error:
+      "Buka https://my.telegram.org/apps di browser Anda untuk melanjutkan.",
+  },
+};
+function showApiGuide() {
+  const guide = document.createElement("dialog");
+  guide.id = "apiGuide";
+  guide.setAttribute("aria-labelledby", "guideHeading");
+  document.body.append(guide);
+  guide.onclose = () => guide.remove();
+  function display(lang) {
+    const copy = guideCopy[lang];
+    guide.lang = lang;
+    const examples = `<dl><dt>App title</dt><dd>My Mac Drive</dd><dt>Short name</dt><dd>mymacdrive42</dd><dt>URL</dt><dd>${copy.url}</dd><dt>Platform</dt><dd>Desktop</dd><dt>Description</dt><dd>${copy.description}</dd></dl><p>${copy.create}</p>`;
+    guide.innerHTML = `<div class="guideTop"><div class="guideTitle">${icon("key-round")}<h2 id="guideHeading">${copy.title}</h2></div>
+ <div class="guideControls"><select aria-label="Language"><option value="en">English</option><option value="id">Bahasa Indonesia</option></select><button class="dismiss" aria-label="${copy.close}">${icon("x")}</button></div></div>
+ <div class="guideBody" tabindex="0"><ol>${copy.steps.map(([name, desc], i) => `<li><h3>${name}</h3><p>${desc}</p>${i === 2 ? examples : ""}</li>`).join("")}</ol>
+ <div class="guideNote">${icon("shield-check")}${copy.security}</div></div>
+ <div class="guideBottom"><small role="alert"></small><button class="dismiss">${copy.done}</button>
+ ${native ? `<button class="primary">${copy.open}${icon("external-link")}</button>` : `<a class="primary" href="https://my.telegram.org/apps" target="_blank" rel="noopener noreferrer">${copy.open}${icon("external-link")}</a>`}</div>`;
+    lucide.createIcons({ root: guide });
+    const select = guide.querySelector("select");
+    select.value = lang;
+    select.onchange = () => {
+      localStorage.setItem("guideLanguage", select.value);
+      display(select.value);
+      guide.querySelector("select").focus();
+    };
+    guide
+      .querySelectorAll(".dismiss")
+      .forEach((b) => (b.onclick = () => guide.close()));
+    if (native)
+      guide.querySelector(".primary").onclick = async () => {
+        try {
+          await invoke("telegramPortal");
+        } catch {
+          guide.querySelector("[role=alert]").textContent = copy.error;
+        }
+      };
+  }
+  display(
+    localStorage.getItem("guideLanguage") === "id" ||
+      (!localStorage.getItem("guideLanguage") &&
+        navigator.language.startsWith("id"))
+      ? "id"
+      : "en",
+  );
+  guide.showModal();
+}
+login.addEventListener("click", (e) => {
+  if (e.target.closest(".guideLink")) showApiGuide();
+});
+
 const screens = {
   welcome: [
     0,
@@ -160,6 +278,7 @@ function loginScreen(s) {
       .map(([a, b]) => `<div>${icon(a)}${b}</div>`)
       .join("")}</div>`,
     api:
+      apiGuideButton() +
       sample("API ID", "12345678") +
       sample("API hash", "•••• •••• •••• •••• •••• ••••"),
     qr: qrShape(),

@@ -81,10 +81,18 @@ function welcome() {
 function credentials() {
   formStep(
     "api",
-    "Use the API ID and hash from your application at my.telegram.org. These values are saved on this Mac.",
-    field("id", "API ID", "number") + field("hash", "API hash", "password"),
+    "Enter the API credentials from my.telegram.org. TeleDrive saves them on this Mac.",
+    apiGuideButton() +
+      field("id", "API ID", "text", "Numeric ID") +
+      field("hash", "API hash", "password", "32 characters"),
     "Continue",
     async (p) => {
+      if (!/^[1-9][0-9]*$/.test(p.id.trim()) || Number(p.id) > 2147483647)
+        throw new Error("API ID must be the number shown as App api_id.");
+      if (!/^[0-9a-f]{32}$/i.test(p.hash.trim()))
+        throw new Error(
+          "Copy all 32 characters of App api_hash from my.telegram.org.",
+        );
       await invoke("configure", { id: Number(p.id), hash: p.hash.trim() });
       await checkAuth();
     },

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Bump the version and archive digest together.
 set -eu
-version=0.1.0
-digest=58c60fb57cfa2d5e0a42acfa4df09c17f20e309640fe7e08b47b61b292647376
+version=0.1.1
+digest=2f47ec7466661c624e32233f0f88319a636fef528d70aa9315a5aa982d9d9fec
 url="https://github.com/ilhamnadhif/teledrive/releases/download/v$version/TeleDrive.app.tar.gz"
 if [ "$(uname -s)" != Darwin ] || [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" != 1 ] || [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 13 ]; then
   echo "TeleDrive requires Apple silicon and macOS 13 or later." >&2

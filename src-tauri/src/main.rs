@@ -146,10 +146,24 @@ impl Core {
                 UI_READY.store(1, Ordering::Relaxed);
                 Ok(Value::Null)
             }
+            "telegramPortal" => {
+                use objc2_app_kit::NSWorkspace;
+                use objc2_foundation::{NSString, NSURL};
+                // Only this fixed URL can be opened. Never pass credentials to the browser.
+                let url = NSURL::URLWithString(&NSString::from_str("https://my.telegram.org/apps"))
+                    .context("Invalid Telegram portal URL")?;
+                ensure!(
+                    NSWorkspace::sharedWorkspace().openURL(&url),
+                    "Cannot open browser"
+                );
+                Ok(Value::Null)
+            }
             "auth" => Ok(self.td.auth()),
             "configure" => {
                 ensure!(
-                    num(&p["id"]) > 0 && string(&p["hash"]).len() == 32,
+                    (1..=i32::MAX as i64).contains(&num(&p["id"]))
+                        && string(&p["hash"]).len() == 32
+                        && string(&p["hash"]).bytes().all(|b| b.is_ascii_hexdigit()),
                     "Enter a valid API ID and hash"
                 );
                 self.td.configure(&self.root, &p, &self.key)?;
