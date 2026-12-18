@@ -31,8 +31,11 @@ window.__TAURI__ = {
         return (await fetch("assets/alps.jpg")).arrayBuffer();
       switch (op) {
         case "cancelThumbnail":
+        case "playback":
         case "shown":
           return null;
+        case "myProfile":
+          return { name: "Dewi Putri", photo: "assets/portrait.jpg" };
         case "auth":
           return fixtureAuth;
         case "phone":

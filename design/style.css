@@ -158,7 +158,6 @@ nav button.active:hover {
   color: #697486;
   width: 16px;
 }
-.base img,
 .status {
   width: 34px;
   height: 34px;
@@ -180,9 +179,67 @@ nav button.active:hover {
   margin-bottom: 11px;
 }
 #account {
-  border-top: 1px solid #e2e6ec;
-  border-radius: 0;
-  padding-top: 17px;
+  position: relative;
+  padding-block: 10px;
+  gap: 9px;
+  padding-right: 4px;
+  background: transparent;
+}
+#account::before {
+  content: "";
+  position: absolute;
+  inset: -2px 8px auto;
+  height: 1px;
+  background: var(--line);
+}
+#account strong, #account small {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#account strong {
+  font-weight: 600;
+}
+#account small {
+  margin-top: 2px;
+}
+.accountAvatar, .accountGear {
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+}
+.accountAvatar {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  width: 36px;
+  height: 36px;
+  background: #e1edff;
+  color: #2464cc;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+}
+.accountAvatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.accountGear {
+  width: 28px;
+  height: 28px;
+  color: #697486;
+  transition: background 0.14s, color 0.14s;
+}
+.accountGear svg.lucide {
+  width: 17px;
+  height: 17px;
+}
+#account:is(:hover, :focus-visible) .accountGear {
+  background: #e2ebfa;
+  color: #1465d5;
+}
+#account:active .accountGear {
+  background: #d2e3fc;
 }
 main {
   min-width: 0;
@@ -719,6 +776,16 @@ dialog::backdrop {
   height: 100%;
   object-fit: contain;
   border: none;
+}
+.videoBuffer {
+  position: absolute;
+  bottom: 58px;
+  padding: 7px 14px;
+  background: rgba(16, 19, 26, 0.85);
+  color: white;
+  font-size: 13px;
+  border-radius: 18px;
+  pointer-events: none;
 }
 .canvas .art {
   position: relative;

@@ -66,6 +66,12 @@ impl Cache {
         }
         Ok(bytes)
     }
+    fn contains(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT 1 FROM chunks WHERE id=?")?
+            .exists([id])?)
+    }
     pub fn put(&self, id: &str, data: &[u8], thumb: bool) -> Result<()> {
         self.db
             .prepare_cached("INSERT OR REPLACE INTO chunks VALUES(?,?,?,?)")?
@@ -150,7 +156,90 @@ fn sips_image(src: &[u8], small: bool, ext: &str) -> Result<Vec<u8>> {
     ensure!(r.status.success(), "macOS cannot decode this image");
     Ok(fs::read(dest)?)
 }
+const VIDEO_BATCH: u64 = 4 * CHUNK;
+const VIDEO_AHEAD: u64 = 24 * CHUNK;
+
+#[derive(Default)]
+pub struct Playback {
+    active: Option<(i64, i64)>,
+    window: Option<(u64, u64)>,
+    cancel: Arc<AtomicBool>,
+    running: bool,
+}
+
 impl Core {
+    pub fn playback(&self, chat: i64, id: i64, enabled: bool) -> Result<Value> {
+        if enabled {
+            let entry = self.entry(chat, id)?;
+            ensure!(
+                classify(entry.name(), string(&entry.meta["m"])) == 1,
+                "Not a video"
+            );
+        }
+        let mut player = self.player.lock().unwrap();
+        if enabled || player.active == Some((chat, id)) {
+            player.cancel.store(true, Ordering::Relaxed);
+            player.cancel = Arc::default();
+            player.active = enabled.then_some((chat, id));
+            player.window = None;
+        }
+        Ok(Value::Null)
+    }
+
+    // Only one producer follows the player's actual byte requests. A seek
+    // replaces its target and closing the viewer drops all pending work.
+    fn buffer_video(self: &Arc<Self>, chat: i64, mid: i64, end: u64, len: u64) {
+        let start = end.next_multiple_of(CHUNK).min(len);
+        let mut p = self.player.lock().unwrap();
+        if p.active != Some((chat, mid)) || start >= len {
+            return;
+        }
+        let target = (start + VIDEO_AHEAD).min(len);
+        let cursor = match p.window {
+            Some((cursor, old_end)) if start <= old_end && target >= old_end => cursor.max(start),
+            _ => start,
+        };
+        p.window = Some((cursor, target));
+        if p.running || cursor >= target {
+            return;
+        }
+        p.running = true;
+        drop(p);
+        let core = self.clone();
+        std::thread::spawn(move || core.fill_buffer());
+    }
+    fn fill_buffer(&self) {
+        loop {
+            let (key, start, end, cancel) = {
+                let mut p = self.player.lock().unwrap();
+                let (Some(key), Some((start, stop))) = (p.active, p.window) else {
+                    p.running = false;
+                    return;
+                };
+                if start >= stop {
+                    p.running = false;
+                    return;
+                }
+                let end = stop.min(start + VIDEO_BATCH);
+                p.window = Some((end, stop));
+                (key, start, end, p.cancel.clone())
+            };
+            let (chat, mid) = key;
+            let result = self
+                .entry(chat, mid)
+                .and_then(|e| self.read_blocks(chat, &e, start, end, &cancel, true));
+            if result.is_err() {
+                // Speculation is best effort. Let the foreground request retry.
+                let mut p = self.player.lock().unwrap();
+                if Arc::ptr_eq(&p.cancel, &cancel)
+                    && p.window.is_some_and(|(cursor, _)| cursor == end)
+                {
+                    p.window = None;
+                }
+            }
+        }
+    }
+
     pub fn read(&self, chat: i64, e: &Entry, start: u64, end: u64) -> Result<Vec<u8>> {
         self.read_cancelable(chat, e, start, end, &AtomicBool::new(false))
     }
@@ -162,7 +251,19 @@ impl Core {
         end: u64,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>> {
+        self.read_blocks(chat, e, start, end, cancel, false)
+    }
+    fn read_blocks(
+        &self,
+        chat: i64,
+        e: &Entry,
+        start: u64,
+        end: u64,
+        cancel: &AtomicBool,
+        warm: bool,
+    ) -> Result<Vec<u8>> {
         ensure!(start <= end && end <= e.size(), "Invalid range");
+        let video = classify(e.name(), string(&e.meta["m"])) == 1;
         let mut out = Vec::new();
         for part in e
             .parts
@@ -178,6 +279,10 @@ impl Core {
                 let off = idx * CHUNK;
                 let n = (part.size - off).min(CHUNK);
                 let id = format!("{chat}:{}:{}:{idx}", part.mid, part.file);
+                if warm && self.cache.lock().unwrap().contains(&id)? {
+                    pos = off + n;
+                    continue;
+                }
                 let hit = self.cache.lock().unwrap().get(&id)?;
                 let data = if let Some(block) = hit {
                     block
@@ -190,6 +295,23 @@ impl Core {
                     } else {
                         let (file_id, _, _) = self.td.document(chat, part)?;
                         check_cancelled(cancel)?;
+                        // One TDLib round trip per contiguous missing span. Keep
+                        // the existing 1 MiB cache keys and encrypted frame layout.
+                        let mut stop = off + n;
+                        if video {
+                            let limit = b
+                                .next_multiple_of(CHUNK)
+                                .min(part.size)
+                                .min(off + VIDEO_BATCH);
+                            while stop < limit {
+                                let next =
+                                    format!("{chat}:{}:{}:{}", part.mid, part.file, stop / CHUNK);
+                                if self.cache.lock().unwrap().contains(&next)? {
+                                    break;
+                                }
+                                stop = (stop + CHUNK).min(limit);
+                            }
+                        }
                         let bytes = if let Some(s) = e.scope {
                             let d = self.drive.read().unwrap();
                             ensure!(d.chat == chat, "Drive changed");
@@ -205,17 +327,45 @@ impl Core {
                                 h
                             };
                             check_cancelled(cancel)?;
-                            let frame_bytes =
-                                self.td.part(file_id, 13 + idx * (CHUNK + 20), n + 20)?;
-                            frame(&k, &head, idx as u32, off + n == part.size, &frame_bytes)?
+                            let frames = (stop - off).div_ceil(CHUNK);
+                            let raw = self.td.part(
+                                file_id,
+                                13 + idx * (CHUNK + 20),
+                                stop - off + frames * 20,
+                            )?;
+                            let mut plain = Vec::with_capacity((stop - off) as usize);
+                            for (i, block) in raw.chunks((CHUNK + 20) as usize).enumerate() {
+                                let index = idx + i as u64;
+                                plain.extend_from_slice(&frame(
+                                    &k,
+                                    &head,
+                                    index as u32,
+                                    (index + 1) * CHUNK >= part.size,
+                                    block,
+                                )?);
+                            }
+                            plain
                         } else {
-                            self.td.part(file_id, off, n)?
+                            self.td.part(file_id, off, stop - off)?
                         };
-                        ensure!(bytes.len() == n as usize, "Truncated Telegram document");
-                        self.cache.lock().unwrap().put(&id, &bytes, false)?;
+                        ensure!(
+                            bytes.len() == (stop - off) as usize,
+                            "Truncated Telegram document"
+                        );
+                        for (i, block) in bytes.chunks(CHUNK as usize).enumerate() {
+                            let key =
+                                format!("{chat}:{}:{}:{}", part.mid, part.file, idx + i as u64);
+                            self.cache.lock().unwrap().put(&key, block, false)?;
+                        }
                         bytes
                     }
                 };
+                let n = data.len() as u64;
+                ensure!(n > pos - off, "Truncated cached block");
+                if warm {
+                    pos = off + n;
+                    continue;
+                }
                 if pos == off && pos == a && b - pos == n && end - start == n {
                     return Ok(data);
                 }
@@ -228,7 +378,7 @@ impl Core {
                 pos += take as u64;
             }
         }
-        ensure!(out.len() == (end - start) as usize, "Missing part");
+        ensure!(warm || out.len() == (end - start) as usize, "Missing part");
         Ok(out)
     }
     pub fn thumbnail(&self, chat: i64, id: i64, ticket: i64) -> Result<Vec<u8>> {
@@ -344,7 +494,7 @@ impl Core {
         self.cache.lock().unwrap().put(&key, &data, thumb)?;
         Ok((data, "image/jpeg".into()))
     }
-    pub fn media(&self, r: Request<Vec<u8>>) -> Result<Response<Vec<u8>>> {
+    pub fn media(self: &Arc<Self>, r: Request<Vec<u8>>) -> Result<Response<Vec<u8>>> {
         let mut fields = r.uri().path().trim_start_matches('/').split('/');
         let chat = fields.next().context("chat")?.parse::<i64>()?;
         let mid = fields.next().context("id")?.parse::<i64>()?;
@@ -388,7 +538,7 @@ impl Core {
             _ => "application/octet-stream".into(),
         };
         if !head && (t == 1 || t == 2) {
-            b = b.min(a + 4 * CHUNK)
+            b = b.min(a + VIDEO_BATCH)
         }
         if !head && t == 3 && ext != "pdf" {
             b = b.min(a + 256000)
@@ -410,6 +560,9 @@ impl Core {
         } else {
             self.read(chat, &e, a, b)?
         };
+        if !head && t == 1 && b - a >= 64 * 1024 {
+            self.buffer_video(chat, mid, b, len);
+        }
         Ok(res.header("Content-Length", b - a).body(body)?)
     }
 }

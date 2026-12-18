@@ -817,7 +817,18 @@ async function preview(f) {
       el.innerHTML =
         (f.type === 2 ? wave() : "") + `<${tag} controls autoplay></${tag}>`;
       const media = el.querySelector(tag);
-      media.onerror = fallback;
+      if (native && tag === "video") {
+        media.autoplay = false;
+        media.playsInline = true;
+        media.preload = "auto";
+        stopVideo = prepareVideo(media, f);
+        media.onerror = () => {
+          if (!el.isConnected) return;
+          stopVideo?.();
+          stopVideo = null;
+          fallback();
+        };
+      } else media.onerror = fallback;
       media.src = f.url;
     } else if (/\.zip$/i.test(f.name)) {
       await showZip(el, f);

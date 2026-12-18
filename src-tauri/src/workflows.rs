@@ -56,6 +56,7 @@ fn fixture(root: &Path) -> Arc<Core> {
         change: Default::default(),
         lanes: Default::default(),
         thumbnails: Default::default(),
+        player: Default::default(),
         scanned: Default::default(),
         queue: Default::default(),
         profiles: Default::default(),
@@ -412,4 +413,148 @@ fn cached_heic_thumbnail_and_full_preview_are_independent() {
     );
     c.api("clear", json!({})).unwrap();
     assert_eq!(c.cache.lock().unwrap().size(), 0);
+}
+
+#[test]
+fn video_reads_a_bounded_window_and_reuses_it_after_pause() {
+    use std::os::unix::fs::FileExt;
+    let root = tempfile::tempdir().unwrap();
+    let mut c = fixture(root.path());
+    let size = 239 * CHUNK;
+    sample_image(&c, size, false);
+    c.drive.write().unwrap().files.get_mut(&42).unwrap().meta["n"] = json!("movie.MOV");
+    let path = root.path().join("movie");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(size).unwrap();
+    file.write_all_at(b"last", 28 * CHUNK - 4).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    Arc::get_mut(&mut c).unwrap().td = td::Td::fixture(move |r| match string(&r["@type"]) {
+        "getMessage" => json!({"content":{"document":{"document":{"id":17}}}}),
+        "downloadFile" => {
+            tx.send((num(&r["offset"]) as u64, num(&r["limit"]) as u64))
+                .unwrap();
+            json!({"local":{"is_downloading_completed":true,"path":path}})
+        }
+        _ => panic!("Unexpected request"),
+    });
+    let get = |method: &str, range: &str| {
+        c.media(
+            Request::builder()
+                .method(method)
+                .uri("media://localhost/-100/42/preview")
+                .header("Range", range)
+                .body(vec![])
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let play = |enabled| {
+        c.api("playback", json!({"chat":-100,"id":42,"enabled":enabled}))
+            .unwrap()
+    };
+    play(true);
+    assert!(get("HEAD", "bytes=0-").body().is_empty());
+    assert!(rx.try_recv().is_err());
+    let result = get("GET", "bytes=0-");
+    assert_eq!(result.status(), 206);
+    assert_eq!(result.body().len(), 4 * CHUNK as usize);
+    for n in 0..7 {
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            (n * 4 * CHUNK, 4 * CHUNK)
+        );
+    }
+    // Wait for the final cache write before pausing or issuing another read.
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while c
+        .cache
+        .lock()
+        .unwrap()
+        .get("-100:42:17:27")
+        .unwrap()
+        .is_none()
+    {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    play(false);
+    assert_eq!(
+        get(
+            "GET",
+            &format!("bytes={}-{}", 28 * CHUNK - 4, 28 * CHUNK - 1)
+        )
+        .body(),
+        b"last"
+    );
+    assert!(rx.try_recv().is_err());
+    assert_eq!(get("GET", &format!("bytes={}-", 120 * CHUNK)).status(), 206);
+    assert_eq!(rx.try_recv().unwrap(), (120 * CHUNK, 4 * CHUNK));
+    play(true);
+    assert_eq!(get("GET", "bytes=0-1").body().len(), 2);
+    assert!(rx.recv_timeout(Duration::from_millis(75)).is_err());
+    play(false);
+}
+
+#[test]
+#[ignore = "requires the release bundle and ffmpeg with libx264"]
+fn native_video_playback() {
+    let temp = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new("ffmpeg")
+        .current_dir(temp.path())
+        .args([
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1080x1920:rate=30:duration=8",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-b:v",
+            "60M",
+            "-minrate",
+            "60M",
+            "-maxrate",
+            "60M",
+            "-bufsize",
+            "60M",
+            "-x264-params",
+            "nal-hrd=cbr:force-cfr=1",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "VideoTest.mov",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let exe =
+        fs::canonicalize("target/release/bundle/macos/TeleDrive.app/Contents/MacOS/teledrive")
+            .unwrap();
+    for seek in [false, true] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.current_dir(temp.path())
+            .args(["--smoke-test", "--video-test"]);
+        if seek {
+            cmd.arg("--seek-test");
+        }
+        let output = cmd.output().unwrap();
+        let out = String::from_utf8_lossy(&output.stdout);
+        let metrics = out
+            .lines()
+            .find_map(|line| line.strip_prefix("Native video decoded "));
+        assert!(
+            output.status.success() && metrics.is_some(),
+            "{out}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metrics: Value = serde_json::from_str(metrics.unwrap()).unwrap();
+        eprintln!("MOV {metrics}");
+        assert_eq!(metrics["sought"], seek);
+        assert_eq!(metrics["stalls"], 0);
+    }
 }

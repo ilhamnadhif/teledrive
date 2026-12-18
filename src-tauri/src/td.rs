@@ -275,6 +275,50 @@ impl Td {
         }
         out
     }
+    // Ask TDLib for the signed-in user only. Keep file paths, phone numbers
+    // and all other account fields out of the WebView.
+    pub fn my_profile(&self) -> Result<Value> {
+        ensure!(self.ready(), "Sign in first");
+        let me = self.call(json!({"@type":"getMe"}))?;
+        let name = [string(&me["first_name"]), string(&me["last_name"])]
+            .join(" ")
+            .trim()
+            .to_owned();
+        let small = &me["profile_photo"]["small"];
+        let photo = self.profile_photo(small).ok();
+        Ok(json!({"name":name,"photo":photo}))
+    }
+    fn profile_photo(&self, small: &Value) -> Result<String> {
+        const MAX: u64 = 1024 * 1024;
+        let id = num(&small["id"]);
+        ensure!(
+            id > 0 && num(&small["size"]) <= MAX as i64,
+            "No small avatar"
+        );
+        // Telegram sometimes reports size 0 until the small file is downloaded.
+        let file = if small["local"]["is_downloading_completed"] == true
+            && Path::new(string(&small["local"]["path"])).is_file()
+        {
+            small.clone()
+        } else {
+            self.call(json!({"@type":"downloadFile","file_id":id,"priority":8,
+                "offset":0,"limit":MAX,"synchronous":true}))?
+        };
+        let local = &file["local"];
+        ensure!(
+            local["is_downloading_completed"] == true,
+            "Incomplete avatar"
+        );
+        let mut bytes = Vec::new();
+        fs::File::open(string(&local["path"]))?
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            !bytes.is_empty() && bytes.len() as u64 <= MAX,
+            "Invalid avatar size"
+        );
+        Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
+    }
     pub fn chats(&self) -> Value {
         for list in ["chatListMain", "chatListArchive"] {
             for _ in 0..100 {
@@ -400,6 +444,42 @@ impl Td {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_uses_small_photo_even_with_unknown_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("small.jpg");
+        fs::write(&path, [0xff, 0xd8, 0xff]).unwrap();
+        let td = Td::fixture(move |v| match string(&v["@type"]) {
+            "getMe" => json!({"first_name":"Dewi","last_name":"Putri","phone_number":"private",
+                "profile_photo":{"small":{"id":55,"size":0},"big":{"id":77}}}),
+            "downloadFile" if v["file_id"] == 55 => {
+                json!({"local":{"is_downloading_completed":true,"path":path}})
+            }
+            _ => json!({"@type":"error","message":"Unexpected request"}),
+        });
+        assert_eq!(
+            td.my_profile().unwrap(),
+            json!({"name":"Dewi Putri","photo":"data:image/jpeg;base64,/9j/"})
+        );
+    }
+
+    #[test]
+    fn profile_keeps_name_when_photo_is_missing_or_unavailable() {
+        for small in [
+            Value::Null,
+            json!({"id":123}),
+            json!({"id":123,"size":2000000}),
+        ] {
+            let td = Td::fixture(move |v| match string(&v["@type"]) {
+                "getMe" => json!({"first_name":"Dewi","profile_photo":{"small":small}}),
+                _ => json!({"@type":"error","message":"offline"}),
+            });
+            assert_eq!(
+                td.my_profile().unwrap(),
+                json!({"name":"Dewi","photo":null})
+            );
+        }
+    }
     #[test]
     fn exposes_delivery_not_full_number_or_code() {
         let info = Td::auth_details(

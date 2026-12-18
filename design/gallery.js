@@ -17,11 +17,102 @@ function photoStrip(items, index) {
   return items.slice(start, start + 9);
 }
 
+function bufferedAhead(media) {
+  const ranges = media.buffered, time = media.currentTime;
+  for (let i = 0; i < ranges.length; i++) {
+    if (ranges.start(i) <= time && ranges.end(i) > time)
+      return ranges.end(i) - time;
+  }
+  return 0;
+}
+
+let stopVideo, playbackUpdates = Promise.resolve();
+function prepareVideo(media, file) {
+  const controller = new AbortController();
+  const on = (type, fn) =>
+    media.addEventListener(type, fn, { signal: controller.signal });
+  const chat = activeChat;
+  let active, starting = true, deadline, indicator;
+  function buffer(enabled) {
+    if (enabled === active) return;
+    active = enabled;
+    playbackUpdates = playbackUpdates
+      .then(() => invoke("playback", { chat, id: file.id, enabled }))
+      .catch(() => {}); // Playback still works without speculative reads.
+  }
+  const status = document.createElement("span");
+  status.className = "videoBuffer";
+  status.setAttribute("role", "status");
+  status.textContent = "Buffering…";
+  status.hidden = true;
+  media.after(status);
+  function waiting() {
+    if (indicator || (!starting && media.paused)) return;
+    indicator = setTimeout(() => (status.hidden = false), 300);
+  }
+  function ready() {
+    clearTimeout(indicator);
+    indicator = null;
+    status.hidden = true;
+  }
+  function cancelStart() {
+    starting = false;
+    clearTimeout(deadline);
+  }
+  function start() {
+    if (!starting) return;
+    cancelStart();
+    media.play().catch(() => {
+      if (media.paused) {
+        ready();
+        buffer(false);
+      }
+    });
+  }
+  function checkBuffer() {
+    if (!starting || media.readyState < 2) return;
+    const remaining = media.duration - media.currentTime;
+    if (bufferedAhead(media) >= Math.min(2.5, remaining - 0.05)) start();
+    // WebKit may suspend preloading until playback actually starts.
+    else deadline ??= setTimeout(start, 3500);
+  }
+  on("loadeddata", checkBuffer);
+  on("canplay", checkBuffer);
+  on("progress", checkBuffer);
+  on("play", () => {
+    cancelStart();
+    buffer(true);
+  });
+  on("playing", ready);
+  on("waiting", waiting);
+  on("seeking", () => {
+    buffer(false);
+    if (!media.paused || starting) buffer(true);
+    waiting();
+  });
+  function pause() {
+    cancelStart();
+    ready();
+    buffer(false);
+  }
+  on("pause", pause);
+  on("ended", pause);
+  waiting();
+  buffer(true);
+  return () => {
+    controller.abort();
+    pause();
+    status.remove();
+  };
+}
+
 let photoView,
   galleryItems = [],
   galleryIndex = 0,
   galleryFullscreen = false;
 function disposePreview() {
+  stopVideo?.();
+  stopVideo = null;
   photoView?.dispose();
   photoView = null;
   const media = viewer.querySelector("video, audio");
@@ -284,4 +375,4 @@ function mountPhoto(canvas, img) {
   };
 }
 if (typeof module !== "undefined")
-  module.exports = { photoBounds, zoomOffset, photoStrip };
+  module.exports = { photoBounds, zoomOffset, photoStrip, bufferedAhead, prepareVideo };

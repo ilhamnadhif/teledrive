@@ -390,6 +390,11 @@ $("#select").onclick = () => {
   renderSelection();
 };
 $("#storage").onclick = () => go("Storage");
+if (!native) {
+  $(".accountAvatar").innerHTML = '<img src="assets/portrait.jpg" alt="">';
+  $("#account strong").textContent = "Ilham";
+  $("#account small").textContent = "Demo drive";
+}
 $("#account").onclick = (e) =>
   popup(e, [
     ["settings", "Drive settings", settings],

@@ -285,11 +285,45 @@ function pollAuth() {
   clearTimeout(authTimer);
   authTimer = setTimeout(guard(checkAuth), 950);
 }
+let profileRequest = 0, lastProfileCheck = 0;
+function showProfile(name, photo) {
+  const label = name.trim() || "Telegram";
+  const initials = label.split(/\s+/u).slice(0, 2)
+    .map(word => Array.from(word)[0]).join("").toUpperCase();
+  const avatar = $(".accountAvatar");
+  $("#account strong").textContent = label;
+  $("#account strong").title = label;
+  avatar.textContent = initials;
+  if (!photo) return;
+  const img = new Image();
+  img.alt = "";
+  img.decoding = "async";
+  img.onerror = () => {
+    if (img.parentElement === avatar) avatar.textContent = initials;
+  };
+  img.src = photo;
+  avatar.replaceChildren(img);
+}
+async function refreshProfile() {
+  const request = ++profileRequest;
+  lastProfileCheck = Date.now();
+  try {
+    const profile = await invoke("myProfile");
+    if (request === profileRequest) showProfile(profile.name, profile.photo);
+  } catch {
+    // A slow or offline profile lookup must not interrupt the drive.
+  }
+}
 async function checkAuth() {
   const previous = $("#login form");
   const info = await invoke("auth");
   if (previous && !previous.isConnected) return;
   const { state, qr } = info;
+  if (state !== "authorizationStateReady" && lastProfileCheck) {
+    profileRequest++;
+    lastProfileCheck = 0;
+    showProfile("Telegram", null);
+  }
   switch (state) {
     case "authorizationStateWaitTdlibParameters":
       return welcome();
@@ -334,6 +368,7 @@ async function checkAuth() {
         sendAuth("emailCode"),
       );
     case "authorizationStateReady": {
+      void refreshProfile();
       draftPhone = requestedNumber = "";
       const last = Number(localStorage.getItem("channel"));
       if (last && initialPage) {
@@ -496,14 +531,14 @@ function loadDrive(d) {
       refreshViewerInfo();
     }
   }
-  $("#account strong").textContent = driveTitle;
+  $("#account small").title = driveTitle;
   $("#account small").textContent = d.locked
     ? d.locked + " locked"
     : d.broken
       ? d.broken + " incomplete"
       : d.encrypted
         ? "Encrypted drive"
-        : "Telegram";
+        : driveTitle || "My Drive";
 }
 async function openDrive() {
   localStorage.setItem("channel", activeChat);
@@ -985,15 +1020,17 @@ if (native) {
   login.oncancel = (e) => e.preventDefault();
   login.onclick = null;
   login.onclose = null;
-  $("#account").innerHTML =
-    '<span class="status">' +
-    icon("user-round") +
-    '</span><span class="grow"><strong>TeleDrive</strong><small>Telegram</small></span>' +
-    icon("settings");
+  window.addEventListener("focus", () => {
+    if (activeChat && !login.open && Date.now() - lastProfileCheck > 300000)
+      void refreshProfile();
+  });
   $("#account").onclick = (e) =>
     popup(e, [
       ["settings", "Drive settings", desktopSettings],
-      ["refresh-cw", "Sync now", guard(() => syncDrive(activeChat))],
+      ["refresh-cw", "Sync now", guard(() => {
+        void refreshProfile();
+        return syncDrive(activeChat);
+      })],
       ["hard-drive", "Switch drive", guard(pickDrive)],
       ["arrow-up-circle", "Check for updates", guard(checkUpdate)],
     ]);
@@ -1062,6 +1099,43 @@ if (native) {
       if (ready?.testDrive) {
         // The isolated macOS smoke test must decode a real binary IPC response.
         loadDrive(ready.testDrive);
+        if (ready.testDrive.files[0]?.type === 1) {
+          login.close();
+          go("Videos");
+          await preview(visible[0]);
+          const video = $("#viewer video");
+          video.muted = true;
+          let stalls = 0, sought = false, frames = 0, dropped = 0, presented = 0;
+          const measure = () => {
+            const quality = video.getVideoPlaybackQuality();
+            frames = Math.max(frames, quality.totalVideoFrames);
+            dropped = Math.max(dropped, quality.droppedVideoFrames);
+          };
+          const sampleFrame = (_, data) => {
+            presented = data.presentedFrames;
+            if (!video.ended) video.requestVideoFrameCallback(sampleFrame);
+          };
+          video.requestVideoFrameCallback?.(sampleFrame);
+          video.onwaiting = () => {
+            if (!video.seeking && video.currentTime > 0) stalls++;
+          };
+          video.ontimeupdate = () => {
+            measure();
+            if (ready.testSeek && !sought && video.currentTime >= 2) {
+              sought = true;
+              video.currentTime = video.duration - 2;
+            }
+          };
+          video.onended = () => {
+            measure();
+            invoke("shown", {
+              decoded: (!ready.testSeek || sought) && video.videoWidth > 0 &&
+                video.currentTime >= video.duration - 0.1,
+              video: { frames, dropped, presented, stalls, sought },
+            });
+          };
+          return;
+        }
         go("Images");
         const img = $("#files img");
         img.onload = () => invoke("shown", { decoded: img.naturalWidth === 800 });

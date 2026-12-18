@@ -445,9 +445,6 @@ dd {
   .base {
     padding-bottom: 6px;
   }
-  #account {
-    padding-top: 12px;
-  }
 }
 @container (max-width:700px) {
   .tabs {
@@ -851,9 +848,6 @@ dd {
 }
 .desktop #login form {
   display: block;
-}
-.desktop #account strong {
-  max-width: 132px;
 }
 .desktop .thumb {
   font-size: 12px;
